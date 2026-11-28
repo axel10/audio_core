@@ -245,6 +245,31 @@ impl AudioSource {
         }
     }
 
+    /// Reads up to `max_samples` interleaved f32 samples into `out` (appending to `out`).
+    /// Returns the number of samples appended, or `0` on EOF.
+    pub fn read_samples(&mut self, out: &mut Vec<f32>, max_samples: usize) -> Result<usize> {
+        if max_samples == 0 {
+            return Ok(0);
+        }
+        if self.pending_samples.is_empty() && !self.refill()? {
+            return Ok(0);
+        }
+        let take = max_samples.min(self.pending_samples.len());
+        let (front, back) = self.pending_samples.as_slices();
+        if take <= front.len() {
+            out.extend_from_slice(&front[..take]);
+        } else {
+            out.extend_from_slice(front);
+            out.extend_from_slice(&back[..take - front.len()]);
+        }
+        if take == self.pending_samples.len() {
+            self.pending_samples.clear();
+        } else {
+            self.pending_samples.drain(..take);
+        }
+        Ok(take)
+    }
+
     pub fn seek_to(&mut self, position: Duration) -> Result<()> {
         if !self.probe.seekable {
             return Err(Error::Message(
@@ -480,5 +505,48 @@ mod tests {
         assert!(is_dsd_codec(ffmpeg::codec::Id::DSD_LSBF_PLANAR));
         assert!(is_dsd_codec(ffmpeg::codec::Id::DSD_MSBF_PLANAR));
         assert!(!is_dsd_codec(ffmpeg::codec::Id::FLAC));
+    }
+
+    #[test]
+    fn read_samples_matches_iterator_and_hits_eof() {
+        let track_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../example/assets/test_music/01 Summer drop.m4a");
+        if !track_path.exists() {
+            return;
+        }
+        let mut iter_source = super::AudioSource::open(&track_path).expect("open iter_source");
+        let mut batch_source = super::AudioSource::open(&track_path).expect("open batch_source");
+
+        let mut iter_head = Vec::with_capacity(10_000);
+        for s in (&mut iter_source).take(10_000) {
+            iter_head.push(s);
+        }
+
+        let mut batch_head = Vec::with_capacity(10_000);
+        while batch_head.len() < 10_000 {
+            let need = 10_000 - batch_head.len();
+            let n = batch_source
+                .read_samples(&mut batch_head, need.min(4096))
+                .expect("read_samples");
+            if n == 0 {
+                break;
+            }
+        }
+        assert_eq!(iter_head, batch_head);
+
+        let mut scratch = Vec::with_capacity(16_384);
+        let mut total_read = batch_head.len();
+        loop {
+            scratch.clear();
+            let n = batch_source
+                .read_samples(&mut scratch, 16_384)
+                .expect("drain read_samples");
+            if n == 0 {
+                break;
+            }
+            assert_eq!(n, scratch.len());
+            total_read += n;
+        }
+        assert!(total_read > 1_000_000);
     }
 }

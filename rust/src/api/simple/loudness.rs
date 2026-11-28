@@ -10,6 +10,7 @@ const CHUNK_FRAMES: usize = 4096;
 const MIN_FINITE_LUFS: f64 = -70.0;
 const MIN_FINITE_DBTP: f64 = -120.0;
 const SHORTTERM_WARMUP_SECONDS: u64 = 3;
+const SHORTTERM_SAMPLE_INTERVAL_MS: u64 = 500;
 const MAX_PERCEPTUAL_OFFSET_LU: f64 = 8.5;
 const LOW_BAND_CUTOFF_HZ: f64 = 250.0;
 const VOCAL_BAND_CENTER_HZ: f64 = 1100.0;
@@ -176,6 +177,10 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
     let mut buffer = Vec::with_capacity(chunk_capacity);
     let mut total_samples: u64 = 0;
     let warmup_samples = SHORTTERM_WARMUP_SECONDS * sample_rate as u64 * channels as u64;
+    let shortterm_interval_samples = ((sample_rate as u64 * SHORTTERM_SAMPLE_INTERVAL_MS / 1000)
+        * channels as u64)
+        .max(channels as u64);
+    let mut next_shortterm_sample = warmup_samples;
     let mut short_term_samples: Vec<f64> = Vec::new();
     let mut low_filters: Vec<Biquad> = (0..channels_usize)
         .map(|_| Biquad::low_pass(sample_rate as f64, LOW_BAND_CUTOFF_HZ, std::f64::consts::FRAC_1_SQRT_2))
@@ -185,46 +190,72 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
         .collect();
     let mut low_energy_sum = 0.0_f64;
     let mut mid_energy_sum = 0.0_f64;
-    let mut ch_idx = 0_usize;
 
-    for sample in &mut source {
-        let s = sample as f64;
-        let low = low_filters[ch_idx].process(s);
-        let mid = mid_filters[ch_idx].process(s);
-        low_energy_sum += low * low;
-        mid_energy_sum += mid * mid;
-        ch_idx += 1;
-        if ch_idx == channels_usize {
-            ch_idx = 0;
-        }
-
-        buffer.push(sample);
-        if buffer.len() == chunk_capacity {
-            analyzer
-                .add_frames_f32(&buffer)
-                .map_err(|e| anyhow::anyhow!("ebur128 add_frames_f32 failed: {e}"))?;
-            total_samples += buffer.len() as u64;
-            buffer.clear();
-            if total_samples >= warmup_samples {
-                if let Ok(st) = analyzer.loudness_shortterm() {
-                    if st.is_finite() && st > MIN_FINITE_LUFS {
-                        short_term_samples.push(st);
-                    }
+    loop {
+        while buffer.len() < chunk_capacity {
+            let remaining = chunk_capacity - buffer.len();
+            match source.read_samples(&mut buffer, remaining) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("[loudness] read_samples error for '{path}': {e}");
+                    break;
                 }
             }
+        }
+
+        if buffer.len() < chunk_capacity {
+            break;
+        }
+
+        for frame in buffer.chunks_exact(channels_usize) {
+            for (ch, &sample) in frame.iter().enumerate() {
+                let s = sample as f64;
+                let low = low_filters[ch].process(s);
+                let mid = mid_filters[ch].process(s);
+                low_energy_sum += low * low;
+                mid_energy_sum += mid * mid;
+            }
+        }
+
+        analyzer
+            .add_frames_f32(&buffer)
+            .map_err(|e| anyhow::anyhow!("ebur128 add_frames_f32 failed: {e}"))?;
+        total_samples += buffer.len() as u64;
+        buffer.clear();
+
+        if total_samples >= next_shortterm_sample {
+            if let Ok(st) = analyzer.loudness_shortterm() {
+                if st.is_finite() && st > MIN_FINITE_LUFS {
+                    short_term_samples.push(st);
+                }
+            }
+            next_shortterm_sample = total_samples + shortterm_interval_samples;
         }
     }
 
     if !buffer.is_empty() {
         let usable_len = (buffer.len() / channels_usize) * channels_usize;
         if usable_len > 0 {
+            let tail = &buffer[..usable_len];
+            for frame in tail.chunks_exact(channels_usize) {
+                for (ch, &sample) in frame.iter().enumerate() {
+                    let s = sample as f64;
+                    let low = low_filters[ch].process(s);
+                    let mid = mid_filters[ch].process(s);
+                    low_energy_sum += low * low;
+                    mid_energy_sum += mid * mid;
+                }
+            }
             analyzer
-                .add_frames_f32(&buffer[..usable_len])
+                .add_frames_f32(tail)
                 .map_err(|e| anyhow::anyhow!("ebur128 add_frames_f32 failed: {e}"))?;
             total_samples += usable_len as u64;
-            if let Ok(st) = analyzer.loudness_shortterm() {
-                if st.is_finite() && st > MIN_FINITE_LUFS {
-                    short_term_samples.push(st);
+            if total_samples >= warmup_samples {
+                if let Ok(st) = analyzer.loudness_shortterm() {
+                    if st.is_finite() && st > MIN_FINITE_LUFS {
+                        short_term_samples.push(st);
+                    }
                 }
             }
         }
@@ -531,5 +562,30 @@ mod tests {
             "album_true_peak={} expected ~ 1.235053",
             album.album_true_peak
         );
+    }
+
+    #[test]
+    fn analyze_bundled_test_track_produces_valid_loudness() {
+        let track_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../example/assets/test_music/01 Summer drop.m4a");
+        if !track_path.exists() {
+            return;
+        }
+        let res = analyze_track_loudness(track_path.to_string_lossy().to_string())
+            .expect("analyze bundled test track");
+        println!(
+            "Bundled track: LUFS={:.2}, perceptual={:.2}, LRA={:.2}, TruePeak={:.4} ({:.2} dBTP), duration={}ms, elapsed={}ms",
+            res.loudness_lufs,
+            res.perceptual_lufs,
+            res.lra_lu,
+            res.true_peak,
+            res.true_peak_dbtp,
+            res.duration_ms,
+            res.elapsed_ms
+        );
+        assert!(res.loudness_lufs.is_finite() && res.loudness_lufs > MIN_FINITE_LUFS);
+        assert!(res.perceptual_lufs.is_finite() && res.perceptual_lufs >= res.loudness_lufs);
+        assert!(res.true_peak > 0.0);
+        assert!(res.duration_ms > 180_000);
     }
 }
