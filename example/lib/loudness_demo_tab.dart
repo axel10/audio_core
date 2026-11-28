@@ -236,8 +236,8 @@ class _LoudnessDemoTabState extends State<LoudnessDemoTab> {
 
   Future<void> _playWithGain(String path, double gainDb) async {
     try {
-      await widget.controller.setNormalizationGain(gainDb);
       await widget.controller.playPaths([path]);
+      await widget.controller.setNormalizationGain(gainDb);
       if (!mounted) return;
       setState(() {
         _playingPath = path;
