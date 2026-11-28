@@ -2725,12 +2725,16 @@ impl SseDecode for crate::api::simple::loudness::AlbumLoudnessResult {
         let mut var_tracks =
             <Vec<crate::api::simple::loudness::TrackLoudnessResult>>::sse_decode(deserializer);
         let mut var_albumLufs = <f64>::sse_decode(deserializer);
+        let mut var_albumPerceptualLufs = <f64>::sse_decode(deserializer);
+        let mut var_albumLraLu = <f64>::sse_decode(deserializer);
         let mut var_albumTruePeak = <f64>::sse_decode(deserializer);
         let mut var_albumTruePeakDbtp = <f64>::sse_decode(deserializer);
         let mut var_totalElapsedMs = <u64>::sse_decode(deserializer);
         return crate::api::simple::loudness::AlbumLoudnessResult {
             tracks: var_tracks,
             album_lufs: var_albumLufs,
+            album_perceptual_lufs: var_albumPerceptualLufs,
+            album_lra_lu: var_albumLraLu,
             album_true_peak: var_albumTruePeak,
             album_true_peak_dbtp: var_albumTruePeakDbtp,
             total_elapsed_ms: var_totalElapsedMs,
@@ -3149,6 +3153,9 @@ impl SseDecode for crate::api::simple::loudness::TrackLoudnessResult {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_path = <String>::sse_decode(deserializer);
         let mut var_loudnessLufs = <f64>::sse_decode(deserializer);
+        let mut var_perceptualLufs = <f64>::sse_decode(deserializer);
+        let mut var_shortTermP90Lufs = <f64>::sse_decode(deserializer);
+        let mut var_lraLu = <f64>::sse_decode(deserializer);
         let mut var_truePeak = <f64>::sse_decode(deserializer);
         let mut var_truePeakDbtp = <f64>::sse_decode(deserializer);
         let mut var_sampleRate = <u32>::sse_decode(deserializer);
@@ -3158,6 +3165,9 @@ impl SseDecode for crate::api::simple::loudness::TrackLoudnessResult {
         return crate::api::simple::loudness::TrackLoudnessResult {
             path: var_path,
             loudness_lufs: var_loudnessLufs,
+            perceptual_lufs: var_perceptualLufs,
+            short_term_p90_lufs: var_shortTermP90Lufs,
+            lra_lu: var_lraLu,
             true_peak: var_truePeak,
             true_peak_dbtp: var_truePeakDbtp,
             sample_rate: var_sampleRate,
@@ -3460,6 +3470,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::simple::loudness::AlbumLoudne
         [
             self.tracks.into_into_dart().into_dart(),
             self.album_lufs.into_into_dart().into_dart(),
+            self.album_perceptual_lufs.into_into_dart().into_dart(),
+            self.album_lra_lu.into_into_dart().into_dart(),
             self.album_true_peak.into_into_dart().into_dart(),
             self.album_true_peak_dbtp.into_into_dart().into_dart(),
             self.total_elapsed_ms.into_into_dart().into_dart(),
@@ -3748,6 +3760,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::simple::loudness::TrackLoudne
         [
             self.path.into_into_dart().into_dart(),
             self.loudness_lufs.into_into_dart().into_dart(),
+            self.perceptual_lufs.into_into_dart().into_dart(),
+            self.short_term_p90_lufs.into_into_dart().into_dart(),
+            self.lra_lu.into_into_dart().into_dart(),
             self.true_peak.into_into_dart().into_dart(),
             self.true_peak_dbtp.into_into_dart().into_dart(),
             self.sample_rate.into_into_dart().into_dart(),
@@ -3944,6 +3959,8 @@ impl SseEncode for crate::api::simple::loudness::AlbumLoudnessResult {
             serializer,
         );
         <f64>::sse_encode(self.album_lufs, serializer);
+        <f64>::sse_encode(self.album_perceptual_lufs, serializer);
+        <f64>::sse_encode(self.album_lra_lu, serializer);
         <f64>::sse_encode(self.album_true_peak, serializer);
         <f64>::sse_encode(self.album_true_peak_dbtp, serializer);
         <u64>::sse_encode(self.total_elapsed_ms, serializer);
@@ -4288,6 +4305,9 @@ impl SseEncode for crate::api::simple::loudness::TrackLoudnessResult {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.path, serializer);
         <f64>::sse_encode(self.loudness_lufs, serializer);
+        <f64>::sse_encode(self.perceptual_lufs, serializer);
+        <f64>::sse_encode(self.short_term_p90_lufs, serializer);
+        <f64>::sse_encode(self.lra_lu, serializer);
         <f64>::sse_encode(self.true_peak, serializer);
         <f64>::sse_encode(self.true_peak_dbtp, serializer);
         <u32>::sse_encode(self.sample_rate, serializer);

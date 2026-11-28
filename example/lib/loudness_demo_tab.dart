@@ -6,6 +6,12 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
+enum _LoudnessDemoMode {
+  off,
+  standard,
+  perceptual,
+}
+
 class LoudnessDemoTab extends StatefulWidget {
   const LoudnessDemoTab({super.key, required this.controller});
 
@@ -20,9 +26,11 @@ class _LoudnessDemoTabState extends State<LoudnessDemoTab> {
   List<TrackLoudnessResult> _trackResults = [];
   AlbumLoudnessResult? _albumResult;
 
+  _LoudnessDemoMode _mode = _LoudnessDemoMode.perceptual;
   double _targetLufs = -18.0;
   bool _clippingProtection = true;
   bool _busy = false;
+  String? _playingPath;
   String? _status;
   String? _error;
 
@@ -170,6 +178,9 @@ class _LoudnessDemoTabState extends State<LoudnessDemoTab> {
   }
 
   double _computeGainDb(double lufs, double peak) {
+    if (_mode == _LoudnessDemoMode.off) {
+      return 0.0;
+    }
     final rawGain = _targetLufs - lufs;
     if (!_clippingProtection || peak <= 0) {
       return rawGain;
@@ -180,14 +191,58 @@ class _LoudnessDemoTabState extends State<LoudnessDemoTab> {
     return math.min(rawGain, maxAllowedGain);
   }
 
-  Future<void> _playWithGain(String path, double gainDb) async {
+  double _effectiveTrackLufs(TrackLoudnessResult track) {
+    return _mode == _LoudnessDemoMode.perceptual
+        ? track.perceptualLufs
+        : track.loudnessLufs;
+  }
+
+  double _effectiveAlbumLufs(AlbumLoudnessResult album) {
+    return _mode == _LoudnessDemoMode.perceptual
+        ? album.albumPerceptualLufs
+        : album.albumLufs;
+  }
+
+  String _modeLabel(_LoudnessDemoMode mode) {
+    switch (mode) {
+      case _LoudnessDemoMode.off:
+        return 'Off';
+      case _LoudnessDemoMode.standard:
+        return 'Standard EBU R128';
+      case _LoudnessDemoMode.perceptual:
+        return '听感均衡 (Perceptual)';
+    }
+  }
+
+  Future<void> _syncPlayingGainIfNeeded() async {
+    final path = _playingPath;
+    if (path == null) return;
+    final idx = _trackResults.indexWhere((t) => t.path == path);
+    if (idx < 0) return;
+    final track = _trackResults[idx];
+    final gain = _computeGainDb(_effectiveTrackLufs(track), track.truePeak);
     try {
-      await widget.controller.equalizer.setPreamp(gainDb);
-      await widget.controller.playPaths([path]);
+      await widget.controller.setNormalizationGain(gain);
       if (!mounted) return;
       setState(() {
         _status =
-            'Playing ${p.basename(path)} with preamp ${gainDb.toStringAsFixed(2)} dB';
+            '[${_modeLabel(_mode)}] ${p.basename(path)} -> norm gain ${gain.toStringAsFixed(2)} dB';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = 'Failed to update normalization gain: $e');
+    }
+  }
+
+  Future<void> _playWithGain(String path, double gainDb) async {
+    try {
+      await widget.controller.setNormalizationGain(gainDb);
+      await widget.controller.playPaths([path]);
+      if (!mounted) return;
+      setState(() {
+        _playingPath = path;
+        _status =
+            'Playing ${p.basename(path)} [${_modeLabel(_mode)}] with norm gain ${gainDb.toStringAsFixed(2)} dB';
       });
     } catch (e) {
       if (!mounted) return;
@@ -240,6 +295,36 @@ class _LoudnessDemoTabState extends State<LoudnessDemoTab> {
                 children: [
                   Row(
                     children: [
+                      const Text('Equalization Mode: '),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: SegmentedButton<_LoudnessDemoMode>(
+                          segments: const [
+                            ButtonSegment(
+                              value: _LoudnessDemoMode.off,
+                              label: Text('Off'),
+                            ),
+                            ButtonSegment(
+                              value: _LoudnessDemoMode.standard,
+                              label: Text('EBU R128'),
+                            ),
+                            ButtonSegment(
+                              value: _LoudnessDemoMode.perceptual,
+                              label: Text('听感均衡'),
+                            ),
+                          ],
+                          selected: {_mode},
+                          onSelectionChanged: (v) {
+                            setState(() => _mode = v.first);
+                            _syncPlayingGainIfNeeded();
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
                       const Text('Target Loudness: '),
                       const SizedBox(width: 8),
                       SegmentedButton<double>(
@@ -251,6 +336,7 @@ class _LoudnessDemoTabState extends State<LoudnessDemoTab> {
                         selected: {_targetLufs},
                         onSelectionChanged: (v) {
                           setState(() => _targetLufs = v.first);
+                          _syncPlayingGainIfNeeded();
                         },
                       ),
                     ],
@@ -259,7 +345,10 @@ class _LoudnessDemoTabState extends State<LoudnessDemoTab> {
                     contentPadding: EdgeInsets.zero,
                     title: const Text('True Peak Clipping Protection (-1.0 dBTP)'),
                     value: _clippingProtection,
-                    onChanged: (v) => setState(() => _clippingProtection = v),
+                    onChanged: (v) {
+                      setState(() => _clippingProtection = v);
+                      _syncPlayingGainIfNeeded();
+                    },
                   ),
                   if (_status != null)
                     Text(
@@ -296,7 +385,10 @@ class _LoudnessDemoTabState extends State<LoudnessDemoTab> {
                     const SizedBox(height: 6),
                     Text(
                       'Album LUFS: ${album.albumLufs.toStringAsFixed(2)} LUFS | '
-                      'Recommended Gain: ${_computeGainDb(album.albumLufs, album.albumTruePeak).toStringAsFixed(2)} dB | '
+                      'Perceptual: ${album.albumPerceptualLufs.toStringAsFixed(2)} LUFS | '
+                      'LRA: ${album.albumLraLu.toStringAsFixed(2)} LU\n'
+                      'Active Gain (${_modeLabel(_mode)}): '
+                      '${_computeGainDb(_effectiveAlbumLufs(album), album.albumTruePeak).toStringAsFixed(2)} dB | '
                       'True Peak: ${album.albumTruePeak.toStringAsFixed(6)} (${album.albumTruePeakDbtp.toStringAsFixed(2)} dBTP) | '
                       'Elapsed: ${album.totalElapsedMs} ms',
                     ),
@@ -317,21 +409,39 @@ class _LoudnessDemoTabState extends State<LoudnessDemoTab> {
             )
           else
             ..._trackResults.map((track) {
-              final gain = _computeGainDb(track.loudnessLufs, track.truePeak);
-              final rawGain = _targetLufs - track.loudnessLufs;
-              final clipped = _clippingProtection && gain < rawGain - 0.001;
+              final effectiveLufs = _effectiveTrackLufs(track);
+              final gain = _computeGainDb(effectiveLufs, track.truePeak);
+              final stdGain = _mode == _LoudnessDemoMode.off
+                  ? 0.0
+                  : _targetLufs - track.loudnessLufs;
+              final rawGain = _mode == _LoudnessDemoMode.off
+                  ? 0.0
+                  : _targetLufs - effectiveLufs;
+              final clipped = _mode != _LoudnessDemoMode.off &&
+                  _clippingProtection &&
+                  gain < rawGain - 0.001;
+              final perceptualDelta = track.perceptualLufs - track.loudnessLufs;
               return Card(
                 child: ListTile(
                   title: Text(p.basename(track.path)),
                   subtitle: Text(
-                    'LUFS: ${track.loudnessLufs.toStringAsFixed(2)} | '
-                    'Gain: ${gain.toStringAsFixed(2)} dB${clipped ? ' (clip-limited)' : ''} | '
-                    'True Peak: ${track.truePeak.toStringAsFixed(6)} (${track.truePeakDbtp.toStringAsFixed(2)} dBTP)\n'
+                    'I: ${track.loudnessLufs.toStringAsFixed(2)} LUFS | '
+                    'Perceptual: ${track.perceptualLufs.toStringAsFixed(2)} LUFS '
+                    '(-${perceptualDelta.toStringAsFixed(2)} dB) | '
+                    'S_p90: ${track.shortTermP90Lufs.toStringAsFixed(2)} | '
+                    'LRA: ${track.lraLu.toStringAsFixed(2)} LU\n'
+                    'Active Gain: ${gain.toStringAsFixed(2)} dB${clipped ? ' (clip-limited)' : ''} '
+                    '(Std: ${stdGain.toStringAsFixed(2)} dB) | '
+                    'True Peak: ${track.truePeakDbtp.toStringAsFixed(2)} dBTP | '
                     '${track.sampleRate} Hz / ${track.channels} ch / ${track.elapsedMs} ms',
                   ),
                   trailing: IconButton(
-                    tooltip: 'Play with computed gain',
-                    icon: const Icon(Icons.play_arrow),
+                    tooltip: 'Play with active mode gain',
+                    icon: Icon(
+                      _playingPath == track.path
+                          ? Icons.replay
+                          : Icons.play_arrow,
+                    ),
                     onPressed: () => _playWithGain(track.path, gain),
                   ),
                 ),

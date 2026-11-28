@@ -9,11 +9,16 @@ use ffmpeg_core::AudioSource;
 const CHUNK_FRAMES: usize = 4096;
 const MIN_FINITE_LUFS: f64 = -70.0;
 const MIN_FINITE_DBTP: f64 = -120.0;
+const SHORTTERM_WARMUP_SECONDS: u64 = 3;
+const MAX_PERCEPTUAL_OFFSET_LU: f64 = 6.0;
 
 #[derive(Debug, Clone)]
 pub struct TrackLoudnessResult {
     pub path: String,
     pub loudness_lufs: f64,
+    pub perceptual_lufs: f64,
+    pub short_term_p90_lufs: f64,
+    pub lra_lu: f64,
     pub true_peak: f64,
     pub true_peak_dbtp: f64,
     pub sample_rate: u32,
@@ -26,6 +31,8 @@ pub struct TrackLoudnessResult {
 pub struct AlbumLoudnessResult {
     pub tracks: Vec<TrackLoudnessResult>,
     pub album_lufs: f64,
+    pub album_perceptual_lufs: f64,
+    pub album_lra_lu: f64,
     pub album_true_peak: f64,
     pub album_true_peak_dbtp: f64,
     pub total_elapsed_ms: u64,
@@ -102,10 +109,27 @@ pub fn analyze_album_loudness(
     let raw_album_lufs = EbuR128::loudness_global_multiple(analyzers.iter())
         .map_err(|e| anyhow::anyhow!("ebur128 album loudness failed: {e}"))?;
     let album_lufs = sanitize_lufs(raw_album_lufs);
+    let album_lra_lu = EbuR128::loudness_range_multiple(analyzers.iter())
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let album_short_term_p90 = if tracks.is_empty() {
+        album_lufs
+    } else {
+        tracks
+            .iter()
+            .map(|t| t.short_term_p90_lufs)
+            .fold(f64::NEG_INFINITY, f64::max)
+            .max(album_lufs)
+    };
+    let album_perceptual_lufs =
+        compute_perceptual_lufs(album_lufs, album_short_term_p90, album_lra_lu);
 
     Ok(AlbumLoudnessResult {
         tracks,
         album_lufs,
+        album_perceptual_lufs,
+        album_lra_lu,
         album_true_peak,
         album_true_peak_dbtp: linear_to_dbtp(album_true_peak),
         total_elapsed_ms: started.elapsed().as_millis() as u64,
@@ -125,13 +149,19 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
         ));
     }
 
-    let mut analyzer = EbuR128::new(channels as u32, sample_rate, Mode::I | Mode::TRUE_PEAK)
-        .map_err(|e| anyhow::anyhow!("ebur128 init failed for '{path}': {e}"))?;
+    let mut analyzer = EbuR128::new(
+        channels as u32,
+        sample_rate,
+        Mode::I | Mode::S | Mode::LRA | Mode::TRUE_PEAK,
+    )
+    .map_err(|e| anyhow::anyhow!("ebur128 init failed for '{path}': {e}"))?;
 
     let channels_usize = channels as usize;
     let chunk_capacity = CHUNK_FRAMES * channels_usize;
     let mut buffer = Vec::with_capacity(chunk_capacity);
     let mut total_samples: u64 = 0;
+    let warmup_samples = SHORTTERM_WARMUP_SECONDS * sample_rate as u64 * channels as u64;
+    let mut short_term_samples: Vec<f64> = Vec::new();
 
     for sample in &mut source {
         buffer.push(sample);
@@ -141,6 +171,13 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
                 .map_err(|e| anyhow::anyhow!("ebur128 add_frames_f32 failed: {e}"))?;
             total_samples += buffer.len() as u64;
             buffer.clear();
+            if total_samples >= warmup_samples {
+                if let Ok(st) = analyzer.loudness_shortterm() {
+                    if st.is_finite() && st > MIN_FINITE_LUFS {
+                        short_term_samples.push(st);
+                    }
+                }
+            }
         }
     }
 
@@ -151,6 +188,11 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
                 .add_frames_f32(&buffer[..usable_len])
                 .map_err(|e| anyhow::anyhow!("ebur128 add_frames_f32 failed: {e}"))?;
             total_samples += usable_len as u64;
+            if let Ok(st) = analyzer.loudness_shortterm() {
+                if st.is_finite() && st > MIN_FINITE_LUFS {
+                    short_term_samples.push(st);
+                }
+            }
         }
     }
 
@@ -158,6 +200,17 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
         .loudness_global()
         .map_err(|e| anyhow::anyhow!("ebur128 loudness_global failed for '{path}': {e}"))?;
     let loudness_lufs = sanitize_lufs(raw_lufs);
+
+    let lra_lu = analyzer
+        .loudness_range()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+
+    let short_term_p90_lufs = percentile_sorted(&mut short_term_samples, 0.90)
+        .unwrap_or(loudness_lufs)
+        .max(MIN_FINITE_LUFS);
+    let perceptual_lufs = compute_perceptual_lufs(loudness_lufs, short_term_p90_lufs, lra_lu);
 
     let mut true_peak = 0.0_f64;
     for ch in 0..channels as u32 {
@@ -175,6 +228,9 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
     let result = TrackLoudnessResult {
         path: path.to_string(),
         loudness_lufs,
+        perceptual_lufs,
+        short_term_p90_lufs,
+        lra_lu,
         true_peak,
         true_peak_dbtp: linear_to_dbtp(true_peak),
         sample_rate,
@@ -184,6 +240,28 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
     };
 
     Ok((result, analyzer))
+}
+
+fn percentile_sorted(values: &mut [f64], quantile: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((values.len() - 1) as f64 * quantile.clamp(0.0, 1.0)).round() as usize;
+    Some(values[idx])
+}
+
+/// Computes perceptual loudness by anchoring integrated LUFS toward the 90th
+/// percentile short-term loudness and applying gentle LRA damping for sparse,
+/// high-dynamic-range tracks (e.g. vocal-heavy / light accompaniment).
+fn compute_perceptual_lufs(integrated_lufs: f64, short_term_p90_lufs: f64, lra_lu: f64) -> f64 {
+    if !integrated_lufs.is_finite() || integrated_lufs <= MIN_FINITE_LUFS {
+        return MIN_FINITE_LUFS;
+    }
+    let st_excess = (short_term_p90_lufs - integrated_lufs).max(0.0);
+    let lra_excess = (lra_lu - 3.0).max(0.0);
+    let offset = (0.65 * st_excess + (0.35 * lra_excess).min(2.5)).clamp(0.0, MAX_PERCEPTUAL_OFFSET_LU);
+    (integrated_lufs + offset).max(MIN_FINITE_LUFS)
 }
 
 fn sanitize_lufs(value: f64) -> f64 {
@@ -219,6 +297,34 @@ mod tests {
     fn empty_album_returns_error() {
         assert!(analyze_album_loudness(Vec::new(), None).is_err());
         assert!(analyze_album_loudness(Vec::new(), Some(4)).is_err());
+    }
+
+    #[test]
+    fn perceptual_lufs_damps_sparse_high_lra_tracks_more_than_flat_tracks() {
+        let flat = compute_perceptual_lufs(-9.46, -8.50, 2.4);
+        let sparse = compute_perceptual_lufs(-14.85, -13.20, 5.6);
+        let flat_offset = flat - (-9.46);
+        let sparse_offset = sparse - (-14.85);
+        assert!(flat_offset > 0.5 && flat_offset < 0.8, "flat_offset={flat_offset}");
+        assert!(sparse_offset > 1.8 && sparse_offset < 2.2, "sparse_offset={sparse_offset}");
+        assert!(sparse_offset > flat_offset + 1.0);
+    }
+
+    #[test]
+    fn perceptual_lufs_clamps_extreme_offset_and_silence() {
+        assert_eq!(compute_perceptual_lufs(MIN_FINITE_LUFS, -10.0, 12.0), MIN_FINITE_LUFS);
+        let extreme = compute_perceptual_lufs(-24.0, -10.0, 18.0);
+        assert!((extreme - (-24.0 + MAX_PERCEPTUAL_OFFSET_LU)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn percentile_sorted_handles_empty_and_quantiles() {
+        let mut empty: Vec<f64> = Vec::new();
+        assert_eq!(percentile_sorted(&mut empty, 0.9), None);
+        let mut vals = vec![-12.0, -18.0, -15.0, -10.0, -20.0];
+        assert_eq!(percentile_sorted(&mut vals, 0.0), Some(-20.0));
+        assert_eq!(percentile_sorted(&mut vals, 0.5), Some(-15.0));
+        assert_eq!(percentile_sorted(&mut vals, 1.0), Some(-10.0));
     }
 
     #[test]

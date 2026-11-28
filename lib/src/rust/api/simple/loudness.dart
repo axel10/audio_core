@@ -6,7 +6,7 @@
 import '../../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `analyze_track_internal`, `linear_to_dbtp`, `sanitize_lufs`
+// These functions are ignored because they are not marked as `pub`: `analyze_track_internal`, `compute_perceptual_lufs`, `linear_to_dbtp`, `percentile_sorted`, `sanitize_lufs`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
 
 /// Analyzes integrated loudness (LUFS) and true peak for a single audio file.
@@ -29,6 +29,8 @@ Future<AlbumLoudnessResult> analyzeAlbumLoudness({
 class AlbumLoudnessResult {
   final List<TrackLoudnessResult> tracks;
   final double albumLufs;
+  final double albumPerceptualLufs;
+  final double albumLraLu;
   final double albumTruePeak;
   final double albumTruePeakDbtp;
   final BigInt totalElapsedMs;
@@ -36,6 +38,8 @@ class AlbumLoudnessResult {
   const AlbumLoudnessResult({
     required this.tracks,
     required this.albumLufs,
+    required this.albumPerceptualLufs,
+    required this.albumLraLu,
     required this.albumTruePeak,
     required this.albumTruePeakDbtp,
     required this.totalElapsedMs,
@@ -45,6 +49,8 @@ class AlbumLoudnessResult {
   int get hashCode =>
       tracks.hashCode ^
       albumLufs.hashCode ^
+      albumPerceptualLufs.hashCode ^
+      albumLraLu.hashCode ^
       albumTruePeak.hashCode ^
       albumTruePeakDbtp.hashCode ^
       totalElapsedMs.hashCode;
@@ -56,6 +62,8 @@ class AlbumLoudnessResult {
           runtimeType == other.runtimeType &&
           tracks == other.tracks &&
           albumLufs == other.albumLufs &&
+          albumPerceptualLufs == other.albumPerceptualLufs &&
+          albumLraLu == other.albumLraLu &&
           albumTruePeak == other.albumTruePeak &&
           albumTruePeakDbtp == other.albumTruePeakDbtp &&
           totalElapsedMs == other.totalElapsedMs;
@@ -64,6 +72,9 @@ class AlbumLoudnessResult {
 class TrackLoudnessResult {
   final String path;
   final double loudnessLufs;
+  final double perceptualLufs;
+  final double shortTermP90Lufs;
+  final double lraLu;
   final double truePeak;
   final double truePeakDbtp;
   final int sampleRate;
@@ -74,6 +85,9 @@ class TrackLoudnessResult {
   const TrackLoudnessResult({
     required this.path,
     required this.loudnessLufs,
+    required this.perceptualLufs,
+    required this.shortTermP90Lufs,
+    required this.lraLu,
     required this.truePeak,
     required this.truePeakDbtp,
     required this.sampleRate,
@@ -86,6 +100,9 @@ class TrackLoudnessResult {
   int get hashCode =>
       path.hashCode ^
       loudnessLufs.hashCode ^
+      perceptualLufs.hashCode ^
+      shortTermP90Lufs.hashCode ^
+      lraLu.hashCode ^
       truePeak.hashCode ^
       truePeakDbtp.hashCode ^
       sampleRate.hashCode ^
@@ -100,6 +117,9 @@ class TrackLoudnessResult {
           runtimeType == other.runtimeType &&
           path == other.path &&
           loudnessLufs == other.loudnessLufs &&
+          perceptualLufs == other.perceptualLufs &&
+          shortTermP90Lufs == other.shortTermP90Lufs &&
+          lraLu == other.lraLu &&
           truePeak == other.truePeak &&
           truePeakDbtp == other.truePeakDbtp &&
           sampleRate == other.sampleRate &&

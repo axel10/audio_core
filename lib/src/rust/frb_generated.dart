@@ -2754,14 +2754,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   AlbumLoudnessResult dco_decode_album_loudness_result(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return AlbumLoudnessResult(
       tracks: dco_decode_list_track_loudness_result(arr[0]),
       albumLufs: dco_decode_f_64(arr[1]),
-      albumTruePeak: dco_decode_f_64(arr[2]),
-      albumTruePeakDbtp: dco_decode_f_64(arr[3]),
-      totalElapsedMs: dco_decode_u_64(arr[4]),
+      albumPerceptualLufs: dco_decode_f_64(arr[2]),
+      albumLraLu: dco_decode_f_64(arr[3]),
+      albumTruePeak: dco_decode_f_64(arr[4]),
+      albumTruePeakDbtp: dco_decode_f_64(arr[5]),
+      totalElapsedMs: dco_decode_u_64(arr[6]),
     );
   }
 
@@ -3101,17 +3103,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TrackLoudnessResult dco_decode_track_loudness_result(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
     return TrackLoudnessResult(
       path: dco_decode_String(arr[0]),
       loudnessLufs: dco_decode_f_64(arr[1]),
-      truePeak: dco_decode_f_64(arr[2]),
-      truePeakDbtp: dco_decode_f_64(arr[3]),
-      sampleRate: dco_decode_u_32(arr[4]),
-      channels: dco_decode_u_16(arr[5]),
-      durationMs: dco_decode_u_64(arr[6]),
-      elapsedMs: dco_decode_u_64(arr[7]),
+      perceptualLufs: dco_decode_f_64(arr[2]),
+      shortTermP90Lufs: dco_decode_f_64(arr[3]),
+      lraLu: dco_decode_f_64(arr[4]),
+      truePeak: dco_decode_f_64(arr[5]),
+      truePeakDbtp: dco_decode_f_64(arr[6]),
+      sampleRate: dco_decode_u_32(arr[7]),
+      channels: dco_decode_u_16(arr[8]),
+      durationMs: dco_decode_u_64(arr[9]),
+      elapsedMs: dco_decode_u_64(arr[10]),
     );
   }
 
@@ -3335,12 +3340,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_tracks = sse_decode_list_track_loudness_result(deserializer);
     var var_albumLufs = sse_decode_f_64(deserializer);
+    var var_albumPerceptualLufs = sse_decode_f_64(deserializer);
+    var var_albumLraLu = sse_decode_f_64(deserializer);
     var var_albumTruePeak = sse_decode_f_64(deserializer);
     var var_albumTruePeakDbtp = sse_decode_f_64(deserializer);
     var var_totalElapsedMs = sse_decode_u_64(deserializer);
     return AlbumLoudnessResult(
       tracks: var_tracks,
       albumLufs: var_albumLufs,
+      albumPerceptualLufs: var_albumPerceptualLufs,
+      albumLraLu: var_albumLraLu,
       albumTruePeak: var_albumTruePeak,
       albumTruePeakDbtp: var_albumTruePeakDbtp,
       totalElapsedMs: var_totalElapsedMs,
@@ -3795,6 +3804,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_path = sse_decode_String(deserializer);
     var var_loudnessLufs = sse_decode_f_64(deserializer);
+    var var_perceptualLufs = sse_decode_f_64(deserializer);
+    var var_shortTermP90Lufs = sse_decode_f_64(deserializer);
+    var var_lraLu = sse_decode_f_64(deserializer);
     var var_truePeak = sse_decode_f_64(deserializer);
     var var_truePeakDbtp = sse_decode_f_64(deserializer);
     var var_sampleRate = sse_decode_u_32(deserializer);
@@ -3804,6 +3816,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     return TrackLoudnessResult(
       path: var_path,
       loudnessLufs: var_loudnessLufs,
+      perceptualLufs: var_perceptualLufs,
+      shortTermP90Lufs: var_shortTermP90Lufs,
+      lraLu: var_lraLu,
       truePeak: var_truePeak,
       truePeakDbtp: var_truePeakDbtp,
       sampleRate: var_sampleRate,
@@ -4070,6 +4085,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_list_track_loudness_result(self.tracks, serializer);
     sse_encode_f_64(self.albumLufs, serializer);
+    sse_encode_f_64(self.albumPerceptualLufs, serializer);
+    sse_encode_f_64(self.albumLraLu, serializer);
     sse_encode_f_64(self.albumTruePeak, serializer);
     sse_encode_f_64(self.albumTruePeakDbtp, serializer);
     sse_encode_u_64(self.totalElapsedMs, serializer);
@@ -4480,6 +4497,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.path, serializer);
     sse_encode_f_64(self.loudnessLufs, serializer);
+    sse_encode_f_64(self.perceptualLufs, serializer);
+    sse_encode_f_64(self.shortTermP90Lufs, serializer);
+    sse_encode_f_64(self.lraLu, serializer);
     sse_encode_f_64(self.truePeak, serializer);
     sse_encode_f_64(self.truePeakDbtp, serializer);
     sse_encode_u_32(self.sampleRate, serializer);
