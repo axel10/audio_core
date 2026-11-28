@@ -10,7 +10,10 @@ const CHUNK_FRAMES: usize = 4096;
 const MIN_FINITE_LUFS: f64 = -70.0;
 const MIN_FINITE_DBTP: f64 = -120.0;
 const SHORTTERM_WARMUP_SECONDS: u64 = 3;
-const MAX_PERCEPTUAL_OFFSET_LU: f64 = 6.0;
+const MAX_PERCEPTUAL_OFFSET_LU: f64 = 8.5;
+const LOW_BAND_CUTOFF_HZ: f64 = 250.0;
+const VOCAL_BAND_CENTER_HZ: f64 = 1100.0;
+const VOCAL_BAND_Q: f64 = 0.55;
 
 #[derive(Debug, Clone)]
 pub struct TrackLoudnessResult {
@@ -19,6 +22,7 @@ pub struct TrackLoudnessResult {
     pub perceptual_lufs: f64,
     pub short_term_p90_lufs: f64,
     pub lra_lu: f64,
+    pub mid_to_low_db: f64,
     pub true_peak: f64,
     pub true_peak_dbtp: f64,
     pub sample_rate: u32,
@@ -33,6 +37,7 @@ pub struct AlbumLoudnessResult {
     pub album_lufs: f64,
     pub album_perceptual_lufs: f64,
     pub album_lra_lu: f64,
+    pub album_mid_to_low_db: f64,
     pub album_true_peak: f64,
     pub album_true_peak_dbtp: f64,
     pub total_elapsed_ms: u64,
@@ -122,14 +127,24 @@ pub fn analyze_album_loudness(
             .fold(f64::NEG_INFINITY, f64::max)
             .max(album_lufs)
     };
-    let album_perceptual_lufs =
-        compute_perceptual_lufs(album_lufs, album_short_term_p90, album_lra_lu);
+    let album_mid_to_low_db = if tracks.is_empty() {
+        0.0
+    } else {
+        tracks.iter().map(|t| t.mid_to_low_db).sum::<f64>() / tracks.len() as f64
+    };
+    let album_perceptual_lufs = compute_perceptual_lufs(
+        album_lufs,
+        album_short_term_p90,
+        album_lra_lu,
+        album_mid_to_low_db,
+    );
 
     Ok(AlbumLoudnessResult {
         tracks,
         album_lufs,
         album_perceptual_lufs,
         album_lra_lu,
+        album_mid_to_low_db,
         album_true_peak,
         album_true_peak_dbtp: linear_to_dbtp(album_true_peak),
         total_elapsed_ms: started.elapsed().as_millis() as u64,
@@ -162,8 +177,27 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
     let mut total_samples: u64 = 0;
     let warmup_samples = SHORTTERM_WARMUP_SECONDS * sample_rate as u64 * channels as u64;
     let mut short_term_samples: Vec<f64> = Vec::new();
+    let mut low_filters: Vec<Biquad> = (0..channels_usize)
+        .map(|_| Biquad::low_pass(sample_rate as f64, LOW_BAND_CUTOFF_HZ, std::f64::consts::FRAC_1_SQRT_2))
+        .collect();
+    let mut mid_filters: Vec<Biquad> = (0..channels_usize)
+        .map(|_| Biquad::band_pass(sample_rate as f64, VOCAL_BAND_CENTER_HZ, VOCAL_BAND_Q))
+        .collect();
+    let mut low_energy_sum = 0.0_f64;
+    let mut mid_energy_sum = 0.0_f64;
+    let mut ch_idx = 0_usize;
 
     for sample in &mut source {
+        let s = sample as f64;
+        let low = low_filters[ch_idx].process(s);
+        let mid = mid_filters[ch_idx].process(s);
+        low_energy_sum += low * low;
+        mid_energy_sum += mid * mid;
+        ch_idx += 1;
+        if ch_idx == channels_usize {
+            ch_idx = 0;
+        }
+
         buffer.push(sample);
         if buffer.len() == chunk_capacity {
             analyzer
@@ -210,7 +244,20 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
     let short_term_p90_lufs = percentile_sorted(&mut short_term_samples, 0.90)
         .unwrap_or(loudness_lufs)
         .max(MIN_FINITE_LUFS);
-    let perceptual_lufs = compute_perceptual_lufs(loudness_lufs, short_term_p90_lufs, lra_lu);
+    let mid_to_low_db = if total_samples > 0 {
+        let denom = total_samples as f64;
+        let low_db = 10.0 * (low_energy_sum / denom).max(1e-12).log10();
+        let mid_db = 10.0 * (mid_energy_sum / denom).max(1e-12).log10();
+        (mid_db - low_db).clamp(-24.0, 24.0)
+    } else {
+        0.0
+    };
+    let perceptual_lufs = compute_perceptual_lufs(
+        loudness_lufs,
+        short_term_p90_lufs,
+        lra_lu,
+        mid_to_low_db,
+    );
 
     let mut true_peak = 0.0_f64;
     for ch in 0..channels as u32 {
@@ -231,6 +278,7 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
         perceptual_lufs,
         short_term_p90_lufs,
         lra_lu,
+        mid_to_low_db,
         true_peak,
         true_peak_dbtp: linear_to_dbtp(true_peak),
         sample_rate,
@@ -242,6 +290,61 @@ fn analyze_track_internal(path: &str) -> anyhow::Result<(TrackLoudnessResult, Eb
     Ok((result, analyzer))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad {
+    fn low_pass(sample_rate: f64, cutoff_hz: f64, q: f64) -> Self {
+        let fc = cutoff_hz.clamp(20.0, sample_rate * 0.45);
+        let w0 = 2.0 * std::f64::consts::PI * fc / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w0) * 0.5) / a0,
+            b1: (1.0 - cos_w0) / a0,
+            b2: ((1.0 - cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn band_pass(sample_rate: f64, center_hz: f64, q: f64) -> Self {
+        let fc = center_hz.clamp(40.0, sample_rate * 0.45);
+        let w0 = 2.0 * std::f64::consts::PI * fc / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: alpha / a0,
+            b1: 0.0,
+            b2: -alpha / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
 fn percentile_sorted(values: &mut [f64], quantile: f64) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -251,17 +354,26 @@ fn percentile_sorted(values: &mut [f64], quantile: f64) -> Option<f64> {
     Some(values[idx])
 }
 
-/// Computes perceptual loudness by anchoring integrated LUFS toward the 90th
-/// percentile short-term loudness and applying gentle LRA damping for sparse,
-/// high-dynamic-range tracks (e.g. vocal-heavy / light accompaniment).
-fn compute_perceptual_lufs(integrated_lufs: f64, short_term_p90_lufs: f64, lra_lu: f64) -> f64 {
+/// Computes perceptual loudness by combining:
+/// 1) 90th-percentile short-term anchoring + LRA dynamic damping, and
+/// 2) Vocal-mid vs low-bass spectral ratio compensation for sparse,
+///    vocal-heavy tracks with light accompaniment.
+fn compute_perceptual_lufs(
+    integrated_lufs: f64,
+    short_term_p90_lufs: f64,
+    lra_lu: f64,
+    mid_to_low_db: f64,
+) -> f64 {
     if !integrated_lufs.is_finite() || integrated_lufs <= MIN_FINITE_LUFS {
         return MIN_FINITE_LUFS;
     }
     let st_excess = (short_term_p90_lufs - integrated_lufs).max(0.0);
     let lra_excess = (lra_lu - 3.0).max(0.0);
-    let offset = (0.65 * st_excess + (0.35 * lra_excess).min(2.5)).clamp(0.0, MAX_PERCEPTUAL_OFFSET_LU);
-    (integrated_lufs + offset).max(MIN_FINITE_LUFS)
+    let dynamic_offset = 0.65 * st_excess + (0.35 * lra_excess).min(2.5);
+    let mid_excess = (mid_to_low_db + 2.0).max(0.0);
+    let spectral_offset = (mid_excess * 0.90).min(4.5);
+    let total_offset = (dynamic_offset + spectral_offset).clamp(0.0, MAX_PERCEPTUAL_OFFSET_LU);
+    (integrated_lufs + total_offset).max(MIN_FINITE_LUFS)
 }
 
 fn sanitize_lufs(value: f64) -> f64 {
@@ -301,20 +413,61 @@ mod tests {
 
     #[test]
     fn perceptual_lufs_damps_sparse_high_lra_tracks_more_than_flat_tracks() {
-        let flat = compute_perceptual_lufs(-9.46, -8.50, 2.4);
-        let sparse = compute_perceptual_lufs(-14.85, -13.20, 5.6);
+        let flat = compute_perceptual_lufs(-9.46, -8.50, 2.4, -3.63);
+        let mid_light = compute_perceptual_lufs(-14.40, -13.40, 2.6, -0.85);
+        let sparse = compute_perceptual_lufs(-14.85, -13.20, 5.6, 1.28);
         let flat_offset = flat - (-9.46);
+        let mid_light_offset = mid_light - (-14.40);
         let sparse_offset = sparse - (-14.85);
         assert!(flat_offset > 0.5 && flat_offset < 0.8, "flat_offset={flat_offset}");
-        assert!(sparse_offset > 1.8 && sparse_offset < 2.2, "sparse_offset={sparse_offset}");
-        assert!(sparse_offset > flat_offset + 1.0);
+        assert!(mid_light_offset > 1.5 && mid_light_offset < 1.9, "mid_light_offset={mid_light_offset}");
+        assert!(sparse_offset > 4.7 && sparse_offset < 5.2, "sparse_offset={sparse_offset}");
+        assert!(sparse_offset > flat_offset + 4.0);
     }
 
     #[test]
     fn perceptual_lufs_clamps_extreme_offset_and_silence() {
-        assert_eq!(compute_perceptual_lufs(MIN_FINITE_LUFS, -10.0, 12.0), MIN_FINITE_LUFS);
-        let extreme = compute_perceptual_lufs(-24.0, -10.0, 18.0);
+        assert_eq!(
+            compute_perceptual_lufs(MIN_FINITE_LUFS, -10.0, 12.0, 5.0),
+            MIN_FINITE_LUFS
+        );
+        let extreme = compute_perceptual_lufs(-24.0, -10.0, 18.0, 10.0);
         assert!((extreme - (-24.0 + MAX_PERCEPTUAL_OFFSET_LU)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn biquad_separates_low_bass_from_vocal_mid_sine_waves() {
+        let sr = 48_000.0;
+        let mut lp = Biquad::low_pass(sr, LOW_BAND_CUTOFF_HZ, std::f64::consts::FRAC_1_SQRT_2);
+        let mut bp = Biquad::band_pass(sr, VOCAL_BAND_CENTER_HZ, VOCAL_BAND_Q);
+
+        let mut low_at_100 = 0.0_f64;
+        let mut mid_at_100 = 0.0_f64;
+        for i in 0..4800 {
+            let x = (2.0 * std::f64::consts::PI * 100.0 * (i as f64) / sr).sin();
+            let l = lp.process(x);
+            let m = bp.process(x);
+            if i >= 2400 {
+                low_at_100 += l * l;
+                mid_at_100 += m * m;
+            }
+        }
+        assert!(low_at_100 > mid_at_100 * 10.0);
+
+        let mut lp2 = Biquad::low_pass(sr, LOW_BAND_CUTOFF_HZ, std::f64::consts::FRAC_1_SQRT_2);
+        let mut bp2 = Biquad::band_pass(sr, VOCAL_BAND_CENTER_HZ, VOCAL_BAND_Q);
+        let mut low_at_1k = 0.0_f64;
+        let mut mid_at_1k = 0.0_f64;
+        for i in 0..4800 {
+            let x = (2.0 * std::f64::consts::PI * 1100.0 * (i as f64) / sr).sin();
+            let l = lp2.process(x);
+            let m = bp2.process(x);
+            if i >= 2400 {
+                low_at_1k += l * l;
+                mid_at_1k += m * m;
+            }
+        }
+        assert!(mid_at_1k > low_at_1k * 100.0);
     }
 
     #[test]

@@ -6,8 +6,9 @@
 import '../../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `analyze_track_internal`, `compute_perceptual_lufs`, `linear_to_dbtp`, `percentile_sorted`, `sanitize_lufs`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `analyze_track_internal`, `band_pass`, `compute_perceptual_lufs`, `linear_to_dbtp`, `low_pass`, `percentile_sorted`, `process`, `sanitize_lufs`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Biquad`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`
 
 /// Analyzes integrated loudness (LUFS) and true peak for a single audio file.
 Future<TrackLoudnessResult> analyzeTrackLoudness({required String path}) =>
@@ -31,6 +32,7 @@ class AlbumLoudnessResult {
   final double albumLufs;
   final double albumPerceptualLufs;
   final double albumLraLu;
+  final double albumMidToLowDb;
   final double albumTruePeak;
   final double albumTruePeakDbtp;
   final BigInt totalElapsedMs;
@@ -40,6 +42,7 @@ class AlbumLoudnessResult {
     required this.albumLufs,
     required this.albumPerceptualLufs,
     required this.albumLraLu,
+    required this.albumMidToLowDb,
     required this.albumTruePeak,
     required this.albumTruePeakDbtp,
     required this.totalElapsedMs,
@@ -51,6 +54,7 @@ class AlbumLoudnessResult {
       albumLufs.hashCode ^
       albumPerceptualLufs.hashCode ^
       albumLraLu.hashCode ^
+      albumMidToLowDb.hashCode ^
       albumTruePeak.hashCode ^
       albumTruePeakDbtp.hashCode ^
       totalElapsedMs.hashCode;
@@ -64,6 +68,7 @@ class AlbumLoudnessResult {
           albumLufs == other.albumLufs &&
           albumPerceptualLufs == other.albumPerceptualLufs &&
           albumLraLu == other.albumLraLu &&
+          albumMidToLowDb == other.albumMidToLowDb &&
           albumTruePeak == other.albumTruePeak &&
           albumTruePeakDbtp == other.albumTruePeakDbtp &&
           totalElapsedMs == other.totalElapsedMs;
@@ -75,6 +80,7 @@ class TrackLoudnessResult {
   final double perceptualLufs;
   final double shortTermP90Lufs;
   final double lraLu;
+  final double midToLowDb;
   final double truePeak;
   final double truePeakDbtp;
   final int sampleRate;
@@ -88,6 +94,7 @@ class TrackLoudnessResult {
     required this.perceptualLufs,
     required this.shortTermP90Lufs,
     required this.lraLu,
+    required this.midToLowDb,
     required this.truePeak,
     required this.truePeakDbtp,
     required this.sampleRate,
@@ -103,6 +110,7 @@ class TrackLoudnessResult {
       perceptualLufs.hashCode ^
       shortTermP90Lufs.hashCode ^
       lraLu.hashCode ^
+      midToLowDb.hashCode ^
       truePeak.hashCode ^
       truePeakDbtp.hashCode ^
       sampleRate.hashCode ^
@@ -120,6 +128,7 @@ class TrackLoudnessResult {
           perceptualLufs == other.perceptualLufs &&
           shortTermP90Lufs == other.shortTermP90Lufs &&
           lraLu == other.lraLu &&
+          midToLowDb == other.midToLowDb &&
           truePeak == other.truePeak &&
           truePeakDbtp == other.truePeakDbtp &&
           sampleRate == other.sampleRate &&
