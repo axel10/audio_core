@@ -1,36 +1,14 @@
 name: Build FFmpeg Dynamic Libraries
 
 on:
+  # 仅手动触发：在 Actions 页面点 "Run workflow" 才会构建。
+  # 需要发版时填写 release_tag（须与 ffmpeg_version.env 中的 FFMPEG_VERSION 一致），留空则只编译不发布。
   workflow_dispatch:
     inputs:
       release_tag:
         description: 'GitHub Release Tag to publish to (e.g. 0.0.1). Leave empty to compile without publishing. Must match FFMPEG_VERSION in ffmpeg_version.env.'
         required: false
         default: ''
-  push:
-    branches:
-      - main
-      - master
-    paths:
-      - '.github/workflows/build-ffmpeg.yml'
-      - 'build-ffmpeg-android.sh'
-      - 'build-ffmpeg-apple.sh'
-      - 'build-ffmpeg-linux.sh'
-      - 'download_sources.sh'
-      - 'ffmpeg-vibeflow-audio/**'
-  pull_request:
-    branches:
-      - main
-      - master
-    paths:
-      - '.github/workflows/build-ffmpeg.yml'
-      - 'build-ffmpeg-android.sh'
-      - 'build-ffmpeg-apple.sh'
-      - 'build-ffmpeg-linux.sh'
-      - 'download_sources.sh'
-      - 'ffmpeg-vibeflow-audio/**'
-  release:
-    types: [published]
 
 jobs:
   build:
@@ -159,10 +137,10 @@ jobs:
           retention-days: 90
 
       - name: Upload to GitHub Release
-        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        if: inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag || github.event.release.tag_name }}
+          tag_name: ${{ inputs.release_tag }}
           files: ${{ matrix.platform.package_path }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -226,10 +204,10 @@ jobs:
           retention-days: 90
 
       - name: Upload to GitHub Release
-        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        if: inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag || github.event.release.tag_name }}
+          tag_name: ${{ inputs.release_tag }}
           files: ffmpeg_lib_android.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -270,10 +248,10 @@ jobs:
           retention-days: 90
 
       - name: Upload to GitHub Release
-        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        if: inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag || github.event.release.tag_name }}
+          tag_name: ${{ inputs.release_tag }}
           files: ffmpeg_lib_apple.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
