@@ -1,8 +1,10 @@
 #!/bin/bash
 
+# FFmpeg source version comes from ffmpeg_version.env (FFMPEG_SRC_VERSION).
+FFMPEG_SRC_VERSION_DEFAULT="9.1"
+
 # URLs
 FDK_AAC_URL="https://downloads.sourceforge.net/opencore-amr/fdk-aac-2.0.3.tar.gz"
-FFMPEG_URL="https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz"
 OPUS_URL="https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz"
 LAME_GIT="https://github.com/axel10/lame-3.100"
 RUST_FFMPEG_GIT="https://github.com/axel10/rust-ffmpeg"
@@ -13,6 +15,14 @@ VCPKG_TRIPLET="x64-windows-audio"
 # Root directory (script location)
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
+
+# Central configuration
+if [ -f "$ROOT_DIR/ffmpeg_version.env" ]; then
+    # shellcheck source=/dev/null
+    . "$ROOT_DIR/ffmpeg_version.env"
+fi
+FFMPEG_SRC_VERSION="${FFMPEG_SRC_VERSION:-$FFMPEG_SRC_VERSION_DEFAULT}"
+FFMPEG_URL="https://ffmpeg.org/releases/ffmpeg-${FFMPEG_SRC_VERSION}.tar.xz"
 
 echo "Downloading sources to $ROOT_DIR..."
 
@@ -80,13 +90,13 @@ else
     fi
 
     # 2. FFmpeg
-    if [ ! -d "ffmpeg-8.1" ]; then
-        echo "Downloading FFmpeg 8.1..."
-        curl -L "$FFMPEG_URL" -o ffmpeg-8.1.tar.xz
-        tar -xJf ffmpeg-8.1.tar.xz
-        rm ffmpeg-8.1.tar.xz
+    if [ ! -d "ffmpeg-${FFMPEG_SRC_VERSION}" ]; then
+        echo "Downloading FFmpeg ${FFMPEG_SRC_VERSION}..."
+        curl -L "$FFMPEG_URL" -o "ffmpeg-${FFMPEG_SRC_VERSION}.tar.xz"
+        tar -xJf "ffmpeg-${FFMPEG_SRC_VERSION}.tar.xz"
+        rm "ffmpeg-${FFMPEG_SRC_VERSION}.tar.xz"
     else
-        echo "ffmpeg-8.1 already exists, skipping."
+        echo "ffmpeg-${FFMPEG_SRC_VERSION} already exists, skipping."
     fi
 
     # 3. libopus

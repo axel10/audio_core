@@ -51,8 +51,9 @@ sudo pacman -S --needed base-devel cmake pkgconf alsa-lib
 各平台预编译 FFmpeg 的**版本和下载地址集中在 `ffmpeg_version.env`**，不要在任何脚本或构建文件里硬编码：
 
 ```ini
-FFMPEG_VERSION=0.7
+FFMPEG_VERSION=0.8                     # 预编译产物的 release tag
 FFMPEG_BASE_URL=https://github.com/axel10/audio_core/releases/download
+FFMPEG_SRC_VERSION=9.1                 # 自己编译时用的 FFmpeg 上游版本
 
 # 可选：按平台整条覆盖下载地址（设置后忽略上面两项）
 # FFMPEG_URL_APPLE= / FFMPEG_URL_LINUX= / FFMPEG_URL_WINDOWS= / FFMPEG_URL_ANDROID=
@@ -62,15 +63,33 @@ FFMPEG_BASE_URL=https://github.com/axel10/audio_core/releases/download
 
 | 平台 | 入口 |
 | --- | --- |
-| Apple | `download-ffmpeg-apple.sh` |
-| Linux | `download-ffmpeg-linux.sh` |
+| Apple | `download-ffmpeg-apple.sh` / `build-ffmpeg-apple.sh` |
+| Linux | `download-ffmpeg-linux.sh` / `build-ffmpeg-linux.sh` |
 | Windows | `download-ffmpeg-windows.ps1` |
-| Android | `android/build.gradle` 的 `downloadFFmpeg` 任务 |
+| Android | `android/build.gradle` 的 `downloadFFmpeg` 任务 / `build-ffmpeg-android.sh` |
+| 源码 | `download_sources.sh`（下载 `ffmpeg-${FFMPEG_SRC_VERSION}.tar.xz`） |
 
 升级版本时，除改 `FFMPEG_VERSION` 外，还要手工同步下面这些**离线场景**（它们无法读取 env）：
 
 - `packaging/flatpak/io.github.axel10.vynody.yml`：URL 和 `sha256` 都要改。
 - `.github/workflows/build-ffmpeg.yml`：发布用的 release tag 必须与 `FFMPEG_VERSION` 一致。
+
+### FFmpeg 源码版本（与上面不是同一个东西）
+
+`FFMPEG_VERSION` 是**预编译产物**的 release tag；从源码自己编译时用的是**上游版本** `FFMPEG_SRC_VERSION`。
+有新上游版本就得先重建、发布新的产物 tag，两者要一起升。
+
+除 env 外，还有两处读不到 env 的地方要手工跟着改：
+
+| 位置 | 内容 |
+| --- | --- |
+| `ffmpeg-vibeflow-audio/vcpkg.json` | `"version"`（对应 `REF n<ver>`） |
+| `ffmpeg-vibeflow-audio/portfile.cmake` | `SHA512`（`ffmpeg/ffmpeg` 的 `n<ver>.tar.gz` 归档）；vcpkg 补丁也要能打到新版本上 |
+| `../scripts/fdroid_prebuild.sh` | `FFMPEG_SRC_VERSION` + `FFMPEG_SHA256`（F-Droid 要求固定 pin） |
+
+Apple / Linux 构建脚本优先找 `ffmpeg-${FFMPEG_SRC_VERSION}`，找不到才扫描 `ffmpeg-*`（版本排序取最高）。
+升级后仍要把旧的 `ffmpeg-<旧版本>` 清掉，并删除 `build/ffmpeg-*` 旧产物再重建，
+否则 `make` 会复用旧版本的目标文件（CI 里的构建都带了 `--clean`，本地手动构建没有）。
 
 ### 生成 Linux FFmpeg 产物
 

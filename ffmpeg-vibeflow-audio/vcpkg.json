@@ -1,6 +1,6 @@
 {
   "name": "ffmpeg-vibeflow-audio",
-  "version": "8.1.1",
+  "version": "9.1",
   "description": [
     "An audio-focused FFmpeg build for Vibeflow with the minimal codec, container, and resampling stack enabled by default.",
     "This overlay keeps FFmpeg portable, but trims the default feature set down to an audio-centric configuration inspired by the project build script."

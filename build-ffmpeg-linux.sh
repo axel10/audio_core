@@ -55,6 +55,13 @@ fi
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$script_dir"
+
+# Central configuration (FFMPEG_SRC_VERSION)
+config_file="$repo_root/ffmpeg_version.env"
+if [[ -f "$config_file" ]]; then
+  # shellcheck source=/dev/null
+  source "$config_file"
+fi
 build_root="$repo_root/build/ffmpeg-linux"
 install_root="${prefix:-$build_root/install}"
 
@@ -75,7 +82,7 @@ find_source_dir() {
     find "$repo_root" -maxdepth 1 -mindepth 1 -type d \
       \( -name "$name" -o -name "${name}-*" -o -name "${name}_*" -o -name "*${name}*" \) \
       \( -exec test -x '{}/configure' \; -o -exec test -f '{}/CMakeLists.txt' \; \) \
-      -print | sort
+      -print | sort -rV
   )
 
   return 1
@@ -116,7 +123,7 @@ require_command ar
 require_command ranlib
 require_command ln
 
-ffmpeg_root="$(find_source_dir FFmpeg || find_source_dir ffmpeg || true)"
+ffmpeg_root="$(find_source_dir "ffmpeg-${FFMPEG_SRC_VERSION:-9.1}" || find_source_dir FFmpeg || find_source_dir ffmpeg || true)"
 lame_root="$(find_source_dir lame || true)"
 opus_root="$(find_source_dir opus || true)"
 fdk_aac_root="$(find_source_dir fdk-aac || find_source_dir fdk_aac || true)"

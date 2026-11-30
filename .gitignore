@@ -36,7 +36,7 @@ target
 example/macos/build
 
 fdk-aac-*
-ffmpeg-8.*
+ffmpeg-[0-9]*
 lame-*
 opus-*
 ffmpeg_lib

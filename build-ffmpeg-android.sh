@@ -75,7 +75,14 @@ fi
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$script_dir"
-ffmpeg_root="$repo_root/ffmpeg-8.1"
+
+# Central configuration (FFMPEG_SRC_VERSION)
+config_file="$repo_root/ffmpeg_version.env"
+if [[ -f "$config_file" ]]; then
+  # shellcheck source=/dev/null
+  source "$config_file"
+fi
+ffmpeg_root="$repo_root/ffmpeg-${FFMPEG_SRC_VERSION:-9.1}"
 if [[ ! -d "$ffmpeg_root" && -d "$repo_root/ffmpeg" ]]; then
   ffmpeg_root="$repo_root/ffmpeg"
 fi

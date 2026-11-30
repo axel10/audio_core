@@ -1,5 +1,4 @@
 diff --git a/libavcodec/cbs.c b/libavcodec/cbs.c
-index 726cdfb9d7..431675643d 100644
 --- a/libavcodec/cbs.c
 +++ b/libavcodec/cbs.c
 @@ -61,6 +61,9 @@ static const CodedBitstreamType *const cbs_type_table[] = {
@@ -11,8 +10,8 @@ index 726cdfb9d7..431675643d 100644
 +#endif
  };
  
- const enum AVCodecID CBS_FUNC(all_codec_ids)[] = {
-@@ -105,7 +108,7 @@ av_cold int CBS_FUNC(init)(CodedBitstreamContext **ctx_ptr,
+ av_cold int CBS_FUNC(init)(CodedBitstreamContext **ctx_ptr,
+@@ -71,7 +74,7 @@ av_cold int CBS_FUNC(init)(CodedBitstreamContext **ctx_ptr,
      int i;
  
      type = NULL;

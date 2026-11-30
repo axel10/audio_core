@@ -36,6 +36,13 @@ fi
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$script_dir"
 
+# Central configuration (FFMPEG_SRC_VERSION)
+config_file="$repo_root/ffmpeg_version.env"
+if [[ -f "$config_file" ]]; then
+  # shellcheck source=/dev/null
+  source "$config_file"
+fi
+
 log() {
   printf "[$(date +%H:%M:%S)] %s\n" "$*"
 }
@@ -51,7 +58,7 @@ find_source_dir() {
   done < <(
     find "$repo_root" -maxdepth 1 -mindepth 1 -type d \
       \( -name "$name" -o -name "${name}-*" -o -name "${name}_*" -o -name "*${name}*" \) \
-      -exec test -x '{}/configure' \; -print | sort
+      -exec test -x '{}/configure' \; -print | sort -rV
   )
   return 1
 }
@@ -76,7 +83,7 @@ extract_builtin_audio_decoders() {
   ' "$allcodecs_file"
 }
 
-ffmpeg_root="$(find_source_dir FFmpeg || find_source_dir ffmpeg || true)"
+ffmpeg_root="$(find_source_dir "ffmpeg-${FFMPEG_SRC_VERSION:-9.1}" || find_source_dir FFmpeg || find_source_dir ffmpeg || true)"
 lame_root="$(find_source_dir lame || true)"
 opus_root="$(find_source_dir opus || true)"
 
