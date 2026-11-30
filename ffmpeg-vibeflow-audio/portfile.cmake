@@ -491,12 +491,6 @@ else()
     set(WITH_OPENCL OFF)
 endif()
 
-if("opengl" IN_LIST FEATURES)
-    set(OPTIONS "${OPTIONS} --enable-opengl")
-else()
-    set(OPTIONS "${OPTIONS} --disable-opengl")
-endif()
-
 if("openh264" IN_LIST FEATURES)
     set(OPTIONS "${OPTIONS} --enable-libopenh264")
     set(WITH_OPENH264 ON)

@@ -158,14 +158,6 @@
           "name": "ffmpeg-vibeflow-audio",
           "default-features": false,
           "features": [
-            "opengl"
-          ],
-          "platform": "!uwp & !(arm64 & windows)"
-        },
-        {
-          "name": "ffmpeg-vibeflow-audio",
-          "default-features": false,
-          "features": [
             "tensorflow"
           ],
           "platform": "x64 & !static & !uwp & !windows"
@@ -517,14 +509,6 @@
       "supports": "!uwp",
       "dependencies": [
         "opencl"
-      ]
-    },
-    "opengl": {
-      "description": "OpenGL rendering",
-      "supports": "!uwp",
-      "dependencies": [
-        "opengl",
-        "opengl-registry"
       ]
     },
     "openh264": {
