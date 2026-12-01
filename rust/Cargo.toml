@@ -88,3 +88,4 @@ strip = false
 
 [patch.crates-io]
 rodio = { git = "https://github.com/axel10/rodio" }
+ffmpeg-sys-next = { git = "https://github.com/axel10/rust-ffmpeg-sys" }
