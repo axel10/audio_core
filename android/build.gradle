@@ -33,7 +33,7 @@ android {
 
     // Bumping the plugin compileSdkVersion requires all clients of this plugin
     // to bump the version in their app.
-    compileSdkVersion 35
+    compileSdkVersion 36
 
     // Keep the plugin aligned with the Flutter toolchain's default NDK.
     // This avoids AGP falling back to an older side-by-side install for the
