@@ -81,7 +81,7 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
   Future<void> load(String path) async {
     try {
       if (_isApple && path.isNotEmpty) {
-        await AppleFileAccess.hold(
+        await AppleFileAccess.holdExclusive(
           path: path,
           holder: AppleFileAccessHolder.playback,
         );
@@ -128,7 +128,7 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
   }) async {
     try {
       if (_isApple && path.isNotEmpty) {
-        await AppleFileAccess.hold(
+        await AppleFileAccess.holdExclusive(
           path: path,
           holder: AppleFileAccessHolder.playback,
         );

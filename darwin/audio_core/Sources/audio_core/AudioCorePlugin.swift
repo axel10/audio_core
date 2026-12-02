@@ -12,6 +12,7 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
   private let fileAccess = SecurityScopedFileAccessCoordinator()
   private var channel: FlutterMethodChannel?
   private var appleFileAccessChannel: FlutterMethodChannel?
+  private var appleOpenedFilesChannel: FlutterMethodChannel?
   private var converterChannel: FlutterMethodChannel?
   private var pendingPickerResult: FlutterResult?
   private let conversionQueue = DispatchQueue(
@@ -19,7 +20,7 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     qos: .userInitiated
   )
   
-  private var preparedAccessPaths = Set<String>()
+  private var preparedAccessPaths: [String: Int] = [:]
   private let preparedAccessPathsLock = NSLock()
 
   /// 冷启动时文档打开可能早于插件注册完成，先攒在这里等 Dart 拉取。
@@ -45,6 +46,10 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
       name: "audio_core.apple_file_access",
       binaryMessenger: messenger
     )
+    let appleOpenedFilesChannel = FlutterMethodChannel(
+      name: "audio_core.apple_opened_files",
+      binaryMessenger: messenger
+    )
     let converterChannel = FlutterMethodChannel(
       name: "audio_core.audio_converter",
       binaryMessenger: messenger
@@ -68,9 +73,11 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     
     instance.channel = channel
     instance.appleFileAccessChannel = appleFileAccessChannel
+    instance.appleOpenedFilesChannel = appleOpenedFilesChannel
     instance.converterChannel = converterChannel
     registrar.addMethodCallDelegate(instance, channel: channel)
     registrar.addMethodCallDelegate(instance, channel: appleFileAccessChannel)
+    registrar.addMethodCallDelegate(instance, channel: appleOpenedFilesChannel)
     registrar.addMethodCallDelegate(instance, channel: converterChannel)
     #if os(iOS)
     // 文档打开走的是 UIScene 生命周期（`scene(_:openURLContexts:)`），
@@ -96,19 +103,23 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     let normalized = normalizedFilePath(path)
     preparedAccessPathsLock.lock()
     defer { preparedAccessPathsLock.unlock() }
-    if !preparedAccessPaths.contains(normalized) {
+    let count = preparedAccessPaths[normalized] ?? 0
+    if count == 0 {
       _ = try fileAccess.acquireAccess(for: normalized)
-      preparedAccessPaths.insert(normalized)
     }
+    preparedAccessPaths[normalized] = count + 1
   }
 
   private func finishFileWrite(path: String) {
     let normalized = normalizedFilePath(path)
     preparedAccessPathsLock.lock()
     defer { preparedAccessPathsLock.unlock() }
-    if preparedAccessPaths.contains(normalized) {
+    guard let count = preparedAccessPaths[normalized], count > 0 else { return }
+    if count == 1 {
       fileAccess.releaseAccess(for: normalized)
-      preparedAccessPaths.remove(normalized)
+      preparedAccessPaths.removeValue(forKey: normalized)
+    } else {
+      preparedAccessPaths[normalized] = count - 1
     }
   }
 
@@ -162,6 +173,14 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
     case "pickAndAuthorizeDirectory":
       #if os(iOS)
+      if self.pendingPickerResult != nil {
+        result(FlutterError(
+          code: "PICKER_ALREADY_ACTIVE",
+          message: "A directory picker is already active",
+          details: nil
+        ))
+        return
+      }
       self.pendingPickerResult = result
       let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
       picker.delegate = self
@@ -374,13 +393,15 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
   private func cleanup() {
     debugPrint("[AudioCorePlugin] cleanup called for instance \(Unmanaged.passUnretained(self).toOpaque())")
     preparedAccessPathsLock.lock()
-    for path in preparedAccessPaths {
+    for path in preparedAccessPaths.keys {
       fileAccess.releaseAccess(for: path)
     }
     preparedAccessPaths.removeAll()
     preparedAccessPathsLock.unlock()
     fileAccess.releaseAllAccess()
     channel = nil
+    appleFileAccessChannel = nil
+    appleOpenedFilesChannel = nil
     converterChannel = nil
   }
 
@@ -390,12 +411,14 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     // 不要调用 releaseAllAccess()：用户授予的曲库 root / 分享目录 / 播放曲目
     // 属于应用级授权，必须活得比插件实例久，否则每次热重启后曲库都变成 0 首。
     preparedAccessPathsLock.lock()
-    for path in preparedAccessPaths {
+    for path in preparedAccessPaths.keys {
       fileAccess.releaseAccess(for: path)
     }
     preparedAccessPaths.removeAll()
     preparedAccessPathsLock.unlock()
     channel = nil
+    appleFileAccessChannel = nil
+    appleOpenedFilesChannel = nil
     converterChannel = nil
   }
 
@@ -570,11 +593,11 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
   /// 把已拿到授权的外部路径推给 Dart；通道尚未建好时先攒着等 Dart 拉取。
   fileprivate func notifyOpenedPaths(_ paths: [String]) {
     guard !paths.isEmpty else { return }
-    guard let appleFileAccessChannel else {
+    guard let appleOpenedFilesChannel else {
       Self.appendPendingOpenedPaths(paths)
       return
     }
-    appleFileAccessChannel.invokeMethod("onOpenFiles", arguments: paths)
+    appleOpenedFilesChannel.invokeMethod("onOpenFiles", arguments: paths)
   }
 }
 
@@ -600,7 +623,7 @@ extension AudioCorePlugin: FlutterSceneLifeCycleDelegate {
         }
       }
       _ = fileAccess.registerPersistentAccess(for: url)
-      paths.append(url.path)
+      paths.append(url.standardizedFileURL.resolvingSymlinksInPath().path)
     }
     notifyOpenedPaths(paths)
     return !paths.isEmpty

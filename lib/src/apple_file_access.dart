@@ -252,7 +252,34 @@ class AppleFileAccessManager {
       actuallyAcquired: granted,
       manager: this,
     );
-    _held[key] = lease;
+    // 只有真正拿到作用域的租约才写入 _held；失败不缓存，避免用户重新授权后
+    // 再次 hold 仍被失败的去重视图卡死。
+    if (granted) {
+      _held[key] = lease;
+    }
+    return lease;
+  }
+
+  /// 以独占方式持有某 holder 名下的单个路径：先申请新路径，再释放该 holder
+  /// 名下的其余历史路径（用于播放器切歌，避免旧曲目租约持续累积）。
+  Future<AppleFileAccessLease> holdExclusive({
+    required String path,
+    required String holder,
+  }) async {
+    final normalized = normalizePath(path);
+    final targetKey = _key(holder, normalized);
+    final lease = await hold(path: normalized, holder: holder);
+
+    final staleKeys = _held.entries
+        .where((entry) => entry.value.holder == holder && entry.key != targetKey)
+        .map((entry) => entry.key)
+        .toList(growable: false);
+    for (final key in staleKeys) {
+      final stale = _held.remove(key);
+      if (stale != null) {
+        await stale.release();
+      }
+    }
     return lease;
   }
 
@@ -291,6 +318,12 @@ class AppleFileAccessManager {
   /// 当前 holder 是否已经持有该路径。
   bool isHeld({required String path, required String holder}) =>
       _held.containsKey(_key(holder, normalizePath(path)));
+
+  /// 当前 holder 名下所有已持有的规范化路径快照。
+  Set<String> heldPaths({required String holder}) => _held.values
+      .where((lease) => lease.holder == holder)
+      .map((lease) => lease.path)
+      .toSet();
 
   /// 瞬态读租约：只覆盖 [body] 执行期间。
   Future<T> withRead<T>(String path, Future<T> Function() body) =>
@@ -438,6 +471,11 @@ abstract final class AppleFileAccess {
     required String holder,
   }) => _instance.hold(path: path, holder: holder);
 
+  static Future<AppleFileAccessLease> holdExclusive({
+    required String path,
+    required String holder,
+  }) => _instance.holdExclusive(path: path, holder: holder);
+
   static Future<void> release({
     required String path,
     required String holder,
@@ -448,6 +486,9 @@ abstract final class AppleFileAccess {
 
   static bool isHeld({required String path, required String holder}) =>
       _instance.isHeld(path: path, holder: holder);
+
+  static Set<String> heldPaths({required String holder}) =>
+      _instance.heldPaths(holder: holder);
 
   static Future<T> withRead<T>(String path, Future<T> Function() body) =>
       _instance.withRead(path, body);

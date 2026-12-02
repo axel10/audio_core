@@ -585,7 +585,7 @@ class AudioCoreController extends ChangeNotifier
               uri.scheme == 'https' ||
               uri.scheme == 'webdav');
       if (!isRemote) {
-        await AppleFileAccess.hold(
+        await AppleFileAccess.holdExclusive(
           path: track.uri,
           holder: AppleFileAccessHolder.playback,
         );
@@ -637,7 +637,7 @@ class AudioCoreController extends ChangeNotifier
               parsed.scheme == 'https' ||
               parsed.scheme == 'webdav');
       if (!isRemote) {
-        await AppleFileAccess.hold(
+        await AppleFileAccess.holdExclusive(
           path: uri,
           holder: AppleFileAccessHolder.playback,
         );
@@ -750,7 +750,7 @@ class AudioCoreController extends ChangeNotifier
               uri.scheme == 'https' ||
               uri.scheme == 'webdav');
       if (!isRemote) {
-        await AppleFileAccess.hold(
+        await AppleFileAccess.holdExclusive(
           path: track.uri,
           holder: AppleFileAccessHolder.playback,
         );
@@ -785,10 +785,7 @@ class AudioCoreController extends ChangeNotifier
 
     if (Platform.isIOS || Platform.isMacOS) {
       for (final path in paths) {
-        await AppleFileAccess.hold(
-          path: path,
-          holder: AppleFileAccessHolder.playback,
-        );
+        await AppleFileAccess.registerPersistent(path);
       }
     }
 

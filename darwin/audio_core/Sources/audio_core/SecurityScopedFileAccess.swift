@@ -3,17 +3,27 @@ import Foundation
 protocol BookmarkPersisting: AnyObject {
   func loadBookmarks() -> [String: Data]
   func saveBookmarks(_ bookmarks: [String: Data])
+  func loadFileBookmarkOrder() -> [String]
+  func saveFileBookmarkOrder(_ order: [String])
+}
+
+extension BookmarkPersisting {
+  func loadFileBookmarkOrder() -> [String] { [] }
+  func saveFileBookmarkOrder(_ order: [String]) {}
 }
 
 final class UserDefaultsBookmarkPersistence: BookmarkPersisting {
   private let storageKey: String
+  private let fileOrderStorageKey: String
   private let defaults: UserDefaults
 
   init(
     storageKey: String = "audio_core.securityScopedBookmarks",
+    fileOrderStorageKey: String = "audio_core.securityScopedFileBookmarkOrder",
     defaults: UserDefaults = .standard
   ) {
     self.storageKey = storageKey
+    self.fileOrderStorageKey = fileOrderStorageKey
     self.defaults = defaults
   }
 
@@ -23,6 +33,14 @@ final class UserDefaultsBookmarkPersistence: BookmarkPersisting {
 
   func saveBookmarks(_ bookmarks: [String: Data]) {
     defaults.set(bookmarks, forKey: storageKey)
+  }
+
+  func loadFileBookmarkOrder() -> [String] {
+    defaults.stringArray(forKey: fileOrderStorageKey) ?? []
+  }
+
+  func saveFileBookmarkOrder(_ order: [String]) {
+    defaults.set(order, forKey: fileOrderStorageKey)
   }
 }
 
@@ -93,41 +111,68 @@ final class SystemSecurityScopeProvider: SecurityScopeProviding {
   }
 }
 
+struct BookmarkResolutionResult {
+  let url: URL
+  let parentScopeURL: URL?
+  let matchedKey: String?
+  let isStale: Bool
+}
+
 final class SecurityScopedBookmarkStore {
   private let persistence: BookmarkPersisting
   private let scopeProvider: SecurityScopeProviding
+  private let maxFileBookmarks: Int
   private var bookmarks: [String: Data]
+  private var fileBookmarkOrder: [String]
   private let stateQueue = DispatchQueue(label: "audio_core.security_scoped_bookmark_store")
 
   init(
     persistence: BookmarkPersisting = UserDefaultsBookmarkPersistence(),
-    scopeProvider: SecurityScopeProviding = SystemSecurityScopeProvider()
+    scopeProvider: SecurityScopeProviding = SystemSecurityScopeProvider(),
+    maxFileBookmarks: Int = 200
   ) {
     self.persistence = persistence
     self.scopeProvider = scopeProvider
-    self.bookmarks = persistence.loadBookmarks()
+    self.maxFileBookmarks = max(1, maxFileBookmarks)
+    let loadedBookmarks = persistence.loadBookmarks()
+    self.bookmarks = loadedBookmarks
+    self.fileBookmarkOrder = persistence.loadFileBookmarkOrder().filter { loadedBookmarks[$0] != nil }
   }
 
   /// Resolves the URL for a path.
   /// 1. Exact match for single-file bookmark (e.g. externally opened file).
   /// 2. If not matched, traverses upwards to find any ancestor folder with a stored bookmark.
-  /// Returns a tuple of (targetURL, resolvedParentScopeURL?).
   func resolveURL(for path: String) throws -> (url: URL, parentScopeURL: URL?) {
+    let resolved = try resolveURLDetailed(for: path)
+    return (resolved.url, resolved.parentScopeURL)
+  }
+
+  func resolveURLDetailed(for path: String) throws -> BookmarkResolutionResult {
     let candidateURL = Self.url(from: path)
 
     return try stateQueue.sync {
       // 1. Exact match
-      if let bookmarkData = lookupBookmarkLocked(for: candidateURL) {
-        let resolved = try resolveBookmarkDataLocked(bookmarkData)
-        return (resolved, nil)
+      if let (matchedKey, bookmarkData) = lookupBookmarkEntryLocked(for: candidateURL) {
+        let (resolved, isStale) = try resolveBookmarkDataLocked(bookmarkData, originalKey: matchedKey)
+        return BookmarkResolutionResult(
+          url: resolved,
+          parentScopeURL: nil,
+          matchedKey: matchedKey,
+          isStale: isStale
+        )
       }
 
       // 2. Upward traversal for ancestor directories
       var current = candidateURL.deletingLastPathComponent()
       while current.path != "/" && !current.path.isEmpty && current.pathComponents.count > 1 {
-        if let parentBookmarkData = lookupBookmarkLocked(for: current) {
-          if let resolvedParent = try? resolveBookmarkDataLocked(parentBookmarkData) {
-            return (candidateURL, resolvedParent)
+        if let (parentKey, parentBookmarkData) = lookupBookmarkEntryLocked(for: current) {
+          if let (resolvedParent, isStale) = try? resolveBookmarkDataLocked(parentBookmarkData, originalKey: parentKey) {
+            return BookmarkResolutionResult(
+              url: candidateURL,
+              parentScopeURL: resolvedParent,
+              matchedKey: parentKey,
+              isStale: isStale
+            )
           }
         }
         let next = current.deletingLastPathComponent()
@@ -135,23 +180,28 @@ final class SecurityScopedBookmarkStore {
         current = next
       }
 
-      return (candidateURL, nil)
+      return BookmarkResolutionResult(
+        url: candidateURL,
+        parentScopeURL: nil,
+        matchedKey: nil,
+        isStale: false
+      )
     }
   }
 
   @discardableResult
-  func remember(url: URL) -> Bool {
+  func remember(url: URL, replacingKey oldKey: String? = nil) -> Bool {
     guard url.isFileURL else { return false }
 
     return stateQueue.sync {
-      rememberLocked(url: url)
+      rememberLocked(url: url, replacingKey: oldKey)
     }
   }
 
   func hasBookmark(for path: String) -> Bool {
     let url = Self.url(from: path)
     return stateQueue.sync {
-      lookupBookmarkLocked(for: url) != nil
+      lookupBookmarkEntryLocked(for: url) != nil
     }
   }
 
@@ -160,7 +210,7 @@ final class SecurityScopedBookmarkStore {
     return stateQueue.sync {
       var current = candidateURL.deletingLastPathComponent()
       while current.path != "/" && !current.path.isEmpty && current.pathComponents.count > 1 {
-        if lookupBookmarkLocked(for: current) != nil {
+        if lookupBookmarkEntryLocked(for: current) != nil {
           return true
         }
         let next = current.deletingLastPathComponent()
@@ -183,21 +233,37 @@ final class SecurityScopedBookmarkStore {
     let directKey = url.path
     let stdKey = url.standardizedFileURL.path
     stateQueue.sync {
-      bookmarks.removeValue(forKey: key)
-      bookmarks.removeValue(forKey: directKey)
-      bookmarks.removeValue(forKey: stdKey)
-      persistence.saveBookmarks(bookmarks)
+      let keysToRemove: Set<String> = [key, directKey, stdKey]
+      var changed = false
+      for k in keysToRemove {
+        if bookmarks.removeValue(forKey: k) != nil {
+          changed = true
+        }
+      }
+      let prevOrderCount = fileBookmarkOrder.count
+      fileBookmarkOrder.removeAll { keysToRemove.contains($0) }
+      if changed {
+        persistence.saveBookmarks(bookmarks)
+      }
+      if fileBookmarkOrder.count != prevOrderCount {
+        persistence.saveFileBookmarkOrder(fileBookmarkOrder)
+      }
     }
   }
 
-  private func lookupBookmarkLocked(for url: URL) -> Data? {
+  private func lookupBookmarkEntryLocked(for url: URL) -> (key: String, data: Data)? {
     let key = Self.bookmarkKey(for: url)
-    if let data = bookmarks[key] { return data }
-    if let data = bookmarks[url.path] { return data }
-    return bookmarks[url.standardizedFileURL.path]
+    if let data = bookmarks[key] { return (key, data) }
+    if let data = bookmarks[url.path] { return (url.path, data) }
+    let stdPath = url.standardizedFileURL.path
+    if let data = bookmarks[stdPath] { return (stdPath, data) }
+    return nil
   }
 
-  private func resolveBookmarkDataLocked(_ bookmarkData: Data) throws -> URL {
+  private func resolveBookmarkDataLocked(
+    _ bookmarkData: Data,
+    originalKey: String
+  ) throws -> (url: URL, isStale: Bool) {
     let (resolvedURL, isStale) = try scopeProvider.resolveBookmarkData(bookmarkData)
 
     if isStale {
@@ -207,10 +273,10 @@ final class SecurityScopedBookmarkStore {
           scopeProvider.stopAccessing(resolvedURL)
         }
       }
-      _ = rememberLocked(url: resolvedURL)
+      _ = rememberLocked(url: resolvedURL, replacingKey: originalKey)
     }
 
-    return resolvedURL
+    return (resolvedURL, isStale)
   }
 
   /// Persists a bookmark for `url`.
@@ -219,22 +285,61 @@ final class SecurityScopedBookmarkStore {
   /// Rebuilding it via `standardizedFileURL` / `resolvingSymlinksInPath()`
   /// drops the security-scope token, so the resulting bookmark can never be
   /// started again after the picker session ends.
-  private func rememberLocked(url: URL) -> Bool {
+  private func rememberLocked(url: URL, replacingKey oldKey: String? = nil) -> Bool {
     guard url.isFileURL else { return false }
 
     do {
       let bookmarkData = try scopeProvider.createBookmarkData(for: url)
       let key = Self.bookmarkKey(for: url)
       bookmarks[key] = bookmarkData
-      // Clean up legacy redundant keys if present
+
+      // Clean up legacy redundant keys and migrated old key if present
       let stdPath = url.standardizedFileURL.path
       if stdPath != key { bookmarks.removeValue(forKey: stdPath) }
       if url.path != key { bookmarks.removeValue(forKey: url.path) }
+      if let oldKey, oldKey != key {
+        bookmarks.removeValue(forKey: oldKey)
+        fileBookmarkOrder.removeAll { $0 == oldKey }
+      }
+
+      // Apply LRU eviction only to single-file bookmarks so directory library roots are never evicted.
+      if !Self.isDirectoryURL(url) {
+        fileBookmarkOrder.removeAll { $0 == key }
+        fileBookmarkOrder.append(key)
+        while fileBookmarkOrder.count > maxFileBookmarks {
+          let evictedKey = fileBookmarkOrder.removeFirst()
+          if evictedKey != key {
+            bookmarks.removeValue(forKey: evictedKey)
+          }
+        }
+        persistence.saveFileBookmarkOrder(fileBookmarkOrder)
+      } else {
+        // Ensure a directory bookmark is not tracked in file LRU order.
+        let prevCount = fileBookmarkOrder.count
+        fileBookmarkOrder.removeAll { $0 == key }
+        if fileBookmarkOrder.count != prevCount {
+          persistence.saveFileBookmarkOrder(fileBookmarkOrder)
+        }
+      }
+
       persistence.saveBookmarks(bookmarks)
       return true
     } catch {
       return false
     }
+  }
+
+  private static func isDirectoryURL(_ url: URL) -> Bool {
+    if url.hasDirectoryPath { return true }
+    if let values = try? url.resourceValues(forKeys: [.isDirectoryKey]),
+       let isDir = values.isDirectory {
+      return isDir
+    }
+    var isDir: ObjCBool = false
+    if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
+      return isDir.boolValue
+    }
+    return false
   }
 
   private static func url(from path: String) -> URL {
@@ -245,20 +350,47 @@ final class SecurityScopedBookmarkStore {
     return URL(fileURLWithPath: trimmed)
   }
 
-  private static func bookmarkKey(for url: URL) -> String {
+  static func bookmarkKey(for url: URL) -> String {
     url.standardizedFileURL.resolvingSymlinksInPath().path
   }
 }
 
 final class SecurityScopedFileAccessCoordinator {
+  /// Optional App Group identifiers explicitly configured by the host app.
+  static var appGroupIdentifiers: [String] = []
+
+  /// Transient holders use reference counts because multiple concurrent short-lived
+  /// reads/writes may touch the exact same path simultaneously.
+  /// Long-lived holders (`scanner`, `playback`, `sharing`, `converter`, etc.) use
+  /// idempotent path sets so Hot Restart or duplicate `begin` calls never leak counts.
+  private static let transientHolders: Set<String> = [
+    "reader",
+    "writer",
+    SecurityScopedFileAccessCoordinator.defaultAccessHolder,
+  ]
+
+  private enum HolderLeaseState {
+    case transientCount(Int)
+    case persistentPaths(Set<String>)
+
+    var isEmpty: Bool {
+      switch self {
+      case .transientCount(let count):
+        return count <= 0
+      case .persistentPaths(let paths):
+        return paths.isEmpty
+      }
+    }
+  }
+
   private let bookmarkStore: SecurityScopedBookmarkStore
   private let scopeProvider: SecurityScopeProviding
   private let sandboxChecker: (String) -> Bool
   private let sandboxPathResolver: (String) -> String?
   private let fileExistsChecker: (String) -> Bool
 
-  /// key → (holder → 引用计数)。
-  private var activeAccessHolders: [String: [String: Int]] = [:]
+  /// scopeKey → (holder → lease state).
+  private var activeAccessHolders: [String: [String: HolderLeaseState]] = [:]
   private var activeAccessURLs: [String: URL] = [:]
   private var startedSecurityScope: [String: Bool] = [:]
   private let stateQueue = DispatchQueue(label: "audio_core.security_scoped_file_access")
@@ -271,34 +403,40 @@ final class SecurityScopedFileAccessCoordinator {
     scopeProvider: SecurityScopeProviding = SystemSecurityScopeProvider(),
     sandboxChecker: @escaping (String) -> Bool = SecurityScopedFileAccessCoordinator.isCurrentSandboxPath,
     sandboxPathResolver: @escaping (String) -> String? = SecurityScopedFileAccessCoordinator.resolveSandboxInternalPath,
-    fileExistsChecker: @escaping (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    fileExistsChecker: @escaping (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
+    maxFileBookmarks: Int = 200
   ) {
     self.scopeProvider = scopeProvider
     self.bookmarkStore = SecurityScopedBookmarkStore(
       persistence: persistence,
-      scopeProvider: scopeProvider
+      scopeProvider: scopeProvider,
+      maxFileBookmarks: maxFileBookmarks
     )
     self.sandboxChecker = sandboxChecker
     self.sandboxPathResolver = sandboxPathResolver
     self.fileExistsChecker = fileExistsChecker
   }
 
+  static func isPath(_ path: String, withinDirectory directory: String) -> Bool {
+    guard !path.isEmpty, !directory.isEmpty else { return false }
+    if directory == "/" { return path.hasPrefix("/") }
+    let normalizedDir = directory.hasSuffix("/") ? String(directory.dropLast()) : directory
+    return path == normalizedDir || path.hasPrefix(normalizedDir + "/")
+  }
+
   static func isCurrentSandboxPath(_ path: String) -> Bool {
     #if os(iOS)
-    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-    let rawPath = trimmed.hasPrefix("file://")
-      ? (URL(string: trimmed)?.standardizedFileURL.resolvingSymlinksInPath().path ?? trimmed)
-      : URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath().path
-
-    let home = NSHomeDirectory()
-    let homePath = URL(fileURLWithPath: home).standardizedFileURL.resolvingSymlinksInPath().path
-    if rawPath.hasPrefix(homePath) {
+    let rawPath = key(forPath: path)
+    let homePath = key(forPath: NSHomeDirectory())
+    if isPath(rawPath, withinDirectory: homePath) {
       return true
     }
-    if let appGroupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.app.vynody.player") {
-      let appGroupPath = appGroupURL.standardizedFileURL.resolvingSymlinksInPath().path
-      if rawPath.hasPrefix(appGroupPath) {
-        return true
+    for groupId in appGroupIdentifiers {
+      if let appGroupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId) {
+        let appGroupPath = key(for: appGroupURL)
+        if isPath(rawPath, withinDirectory: appGroupPath) {
+          return true
+        }
       }
     }
     #endif
@@ -307,34 +445,16 @@ final class SecurityScopedFileAccessCoordinator {
 
   static func resolveSandboxInternalPath(_ path: String) -> String? {
     #if os(iOS)
-    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-    let rawPath = trimmed.hasPrefix("file://")
-      ? (URL(string: trimmed)?.standardizedFileURL.resolvingSymlinksInPath().path ?? trimmed)
-      : URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath().path
-
-    let home = NSHomeDirectory()
-    let homePath = URL(fileURLWithPath: home).standardizedFileURL.resolvingSymlinksInPath().path
-    if rawPath.hasPrefix(homePath) {
+    let rawPath = key(forPath: path)
+    let homePath = key(forPath: NSHomeDirectory())
+    if isPath(rawPath, withinDirectory: homePath) {
       return rawPath
     }
-    if let appGroupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.app.vynody.player") {
-      let appGroupPath = appGroupURL.standardizedFileURL.resolvingSymlinksInPath().path
-      if rawPath.hasPrefix(appGroupPath) {
-        return rawPath
-      }
-    }
-
-    // Match any legacy / stale sandbox container UUID for Documents / Library / tmp that exists in current home sandbox
-    // ONLY if the rawPath does not exist on disk and candidate exists in current home sandbox.
-    if !FileManager.default.fileExists(atPath: rawPath) {
-      if let range = rawPath.range(of: #"/Containers/Data/Application/[^/]+/(Documents|Library|tmp)($|/.*)"#, options: .regularExpression) {
-        let match = String(rawPath[range])
-        if let subRange = match.range(of: #"/(Documents|Library|tmp)($|/.*)"#, options: .regularExpression) {
-          let subPath = String(match[subRange])
-          let candidate = homePath + subPath
-          if FileManager.default.fileExists(atPath: candidate) {
-            return candidate
-          }
+    for groupId in appGroupIdentifiers {
+      if let appGroupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId) {
+        let appGroupPath = key(for: appGroupURL)
+        if isPath(rawPath, withinDirectory: appGroupPath) {
+          return rawPath
         }
       }
     }
@@ -364,6 +484,7 @@ final class SecurityScopedFileAccessCoordinator {
     let (url, parentScopeURL) = try bookmarkStore.resolveURL(for: path)
     _ = retainAccess(
       for: parentScopeURL ?? url,
+      requestPath: Self.key(forPath: path),
       holder: Self.defaultAccessHolder
     )
     return url
@@ -432,13 +553,17 @@ final class SecurityScopedFileAccessCoordinator {
     guard let (url, parentScopeURL) = try? bookmarkStore.resolveURL(for: path) else {
       return false
     }
-    return retainAccess(for: parentScopeURL ?? url, holder: holder)
+    return retainAccess(
+      for: parentScopeURL ?? url,
+      requestPath: Self.key(forPath: path),
+      holder: holder
+    )
   }
 
   /// Starts the scope for `url` and registers the session only when it really
   /// became active.
   @discardableResult
-  private func retainAccess(for url: URL, holder: String) -> Bool {
+  private func retainAccess(for url: URL, requestPath: String, holder: String) -> Bool {
     let key = Self.key(for: url)
     var started = false
     stateQueue.sync {
@@ -447,9 +572,22 @@ final class SecurityScopedFileAccessCoordinator {
         activeAccessURLs[key] = url
         startedSecurityScope[key] = true
       }
-      var counts = activeAccessHolders[key] ?? [:]
-      counts[holder, default: 0] += 1
-      activeAccessHolders[key] = counts
+      var holders = activeAccessHolders[key] ?? [:]
+      if Self.transientHolders.contains(holder) {
+        if case .transientCount(let count)? = holders[holder] {
+          holders[holder] = .transientCount(count + 1)
+        } else {
+          holders[holder] = .transientCount(1)
+        }
+      } else {
+        if case .persistentPaths(var paths)? = holders[holder] {
+          paths.insert(requestPath)
+          holders[holder] = .persistentPaths(paths)
+        } else {
+          holders[holder] = .persistentPaths([requestPath])
+        }
+      }
+      activeAccessHolders[key] = holders
       started = true
     }
     return started
@@ -496,25 +634,29 @@ final class SecurityScopedFileAccessCoordinator {
     guard bookmarkStore.hasBookmark(for: path) || bookmarkStore.hasParentBookmark(for: path) else {
       return nil
     }
-    guard let (url, parentScopeURL) = try? bookmarkStore.resolveURL(for: path) else {
+    guard let resolution = try? bookmarkStore.resolveURLDetailed(for: path) else {
       return nil
     }
-    let scopeTarget = parentScopeURL ?? url
+    let scopeTarget = resolution.parentScopeURL ?? resolution.url
     let started = scopeProvider.startAccessing(scopeTarget)
     defer {
       if started {
         scopeProvider.stopAccessing(scopeTarget)
       }
     }
-    guard started, fileExistsChecker(url.path) else {
+    guard started, fileExistsChecker(resolution.url.path) else {
       return nil
     }
-    if parentScopeURL == nil {
-      _ = bookmarkStore.remember(url: url)
-    } else if let parentScopeURL {
-      _ = bookmarkStore.remember(url: parentScopeURL)
+
+    // Only rewrite persisted bookmark when stale or when container path migrated,
+    // and clean up the obsolete key upon migration.
+    let resolvedKey = SecurityScopedBookmarkStore.bookmarkKey(for: scopeTarget)
+    let migrated = resolution.matchedKey != nil && resolution.matchedKey != resolvedKey
+    if resolution.isStale || migrated {
+      _ = bookmarkStore.remember(url: scopeTarget, replacingKey: resolution.matchedKey)
     }
-    return url.path
+
+    return resolution.url.path
   }
 
   func releaseAccess(
@@ -524,14 +666,15 @@ final class SecurityScopedFileAccessCoordinator {
     if sandboxChecker(path) {
       return
     }
-    let key: String
+    let requestKey = Self.key(forPath: path)
+    let scopeKey: String
     if let resolved = try? bookmarkStore.resolveURL(for: path) {
-      key = Self.key(for: resolved.parentScopeURL ?? resolved.url)
+      scopeKey = Self.key(for: resolved.parentScopeURL ?? resolved.url)
     } else {
-      key = Self.key(forPath: path)
+      scopeKey = requestKey
     }
     stateQueue.sync {
-      releaseAccessLocked(forKey: key, holder: holder)
+      releaseAccessLocked(forKey: scopeKey, requestPath: requestKey, holder: holder)
     }
   }
 
@@ -557,22 +700,30 @@ final class SecurityScopedFileAccessCoordinator {
     return try body(url)
   }
 
-  private func releaseAccessLocked(forKey key: String, holder: String) {
-    guard var counts = activeAccessHolders[key] else { return }
-    guard let current = counts[holder], current > 0 else { return }
+  private func releaseAccessLocked(forKey key: String, requestPath: String, holder: String) {
+    guard var holders = activeAccessHolders[key], let current = holders[holder] else { return }
 
-    let next = current - 1
-    if next > 0 {
-      counts[holder] = next
-      activeAccessHolders[key] = counts
+    let updated: HolderLeaseState
+    switch current {
+    case .transientCount(let count):
+      guard count > 0 else { return }
+      updated = .transientCount(count - 1)
+    case .persistentPaths(var paths):
+      paths.remove(requestPath)
+      updated = .persistentPaths(paths)
+    }
+
+    if !updated.isEmpty {
+      holders[holder] = updated
+      activeAccessHolders[key] = holders
       return
     }
 
-    counts.removeValue(forKey: holder)
-    if counts.isEmpty {
+    holders.removeValue(forKey: holder)
+    if holders.isEmpty {
       releaseAllAccessLocked(forKey: key)
     } else {
-      activeAccessHolders[key] = counts
+      activeAccessHolders[key] = holders
     }
   }
 

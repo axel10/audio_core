@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 /// iOS 外部打开（文件 app 里「用 Vynody 打开」、共享菜单等）的事件入口。
@@ -10,7 +11,7 @@ import 'package:flutter/services.dart';
 /// 这里只做两件事：把原生回推的路径转成流；取回冷启动阶段攒下的路径。
 abstract final class AppleOpenedFiles {
   static const MethodChannel _channel = MethodChannel(
-    'audio_core.apple_file_access',
+    'audio_core.apple_opened_files',
   );
 
   static final StreamController<List<String>> _events =
@@ -24,8 +25,10 @@ abstract final class AppleOpenedFiles {
   /// 挂上通道处理器，并取回「冷启动时插件尚未就绪」阶段攒下的路径。
   ///
   /// 重复调用无副作用；非 iOS 平台直接返回空列表。
-  static Future<List<String>> attach() async {
-    if (!Platform.isIOS) return const <String>[];
+  static Future<List<String>> attach({
+    @visibleForTesting bool? isIOSOverride,
+  }) async {
+    if (!(isIOSOverride ?? Platform.isIOS)) return const <String>[];
 
     if (!_attached) {
       _attached = true;
