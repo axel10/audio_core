@@ -10,7 +10,8 @@ project(${PROJECT_NAME} LANGUAGES CXX)
 
 set(FFMPEG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg")
 
-if(NOT EXISTS "${FFMPEG_DIR}/bin/avcodec-62.dll")
+file(GLOB FFMPEG_AVCODEC_DLL "${FFMPEG_DIR}/bin/avcodec-*.dll")
+if(NOT FFMPEG_AVCODEC_DLL)
   message(STATUS "Precompiled FFmpeg Windows binaries not found at ${FFMPEG_DIR}. Downloading...")
   set(DOWNLOAD_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/../download-ffmpeg-windows.ps1")
   get_filename_component(DOWNLOAD_SCRIPT "${DOWNLOAD_SCRIPT}" REALPATH)
@@ -23,6 +24,11 @@ if(NOT EXISTS "${FFMPEG_DIR}/bin/avcodec-62.dll")
   endif()
 endif()
 
+file(GLOB FFMPEG_BUNDLED_DLLS "${FFMPEG_DIR}/bin/*.dll")
+if(NOT FFMPEG_BUNDLED_DLLS)
+  message(FATAL_ERROR "No FFmpeg DLLs found in ${FFMPEG_DIR}/bin")
+endif()
+
 include("../cargokit/cmake/cargokit.cmake")
 apply_cargokit(${PROJECT_NAME} ../rust audio_core "")
 
@@ -31,12 +37,6 @@ apply_cargokit(${PROJECT_NAME} ../rust audio_core "")
 # external build triggered from this build file.
 set(audio_core_bundled_libraries
   "${${PROJECT_NAME}_cargokit_lib}"
-  "${FFMPEG_DIR}/bin/avcodec-62.dll"
-  "${FFMPEG_DIR}/bin/avfilter-11.dll"
-  "${FFMPEG_DIR}/bin/avformat-62.dll"
-  "${FFMPEG_DIR}/bin/avutil-60.dll"
-  "${FFMPEG_DIR}/bin/libmp3lame.dll"
-  "${FFMPEG_DIR}/bin/opus.dll"
-  "${FFMPEG_DIR}/bin/swresample-6.dll"
+  ${FFMPEG_BUNDLED_DLLS}
   PARENT_SCOPE
 )

@@ -23,10 +23,11 @@ if (Test-Path -LiteralPath $configFile) {
 }
 
 $versionFile = Join-Path -Path $targetDir -ChildPath "version.txt"
-$checkFile = Join-Path -Path $targetDir -ChildPath "bin\avcodec-62.dll"
+$binDir = Join-Path -Path $targetDir -ChildPath "bin"
 
 # Check if libraries already exist and match version
-if ((Test-Path -LiteralPath $checkFile) -and (Test-Path -LiteralPath $versionFile)) {
+$hasAvcodec = (Test-Path -LiteralPath $binDir) -and ((Get-ChildItem -LiteralPath $binDir -Filter "avcodec-*.dll" -File -ErrorAction SilentlyContinue).Count -gt 0)
+if ($hasAvcodec -and (Test-Path -LiteralPath $versionFile)) {
     $existingVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim()
     if ($existingVersion -eq $ffmpegVersion) {
         Write-Host "FFmpeg Windows binaries ($ffmpegVersion) already exist at $targetDir, skipping download."
@@ -47,6 +48,10 @@ if (Test-Path -LiteralPath $targetDir) {
 New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::ExtractToDirectory($tempFile, $targetDir)
+if (-not ((Test-Path -LiteralPath $binDir) -and ((Get-ChildItem -LiteralPath $binDir -Filter "avcodec-*.dll" -File -ErrorAction SilentlyContinue).Count -gt 0))) {
+    Write-Error "Extracted FFmpeg archive does not contain avcodec-*.dll in $binDir"
+    Exit 1
+}
 Set-Content -LiteralPath $versionFile -Value $ffmpegVersion -Force
 Remove-Item -LiteralPath $tempFile -Force
 
