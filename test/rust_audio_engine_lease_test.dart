@@ -137,4 +137,99 @@ void main() {
     );
     await engine.dispose();
   });
+
+  test('extractFingerprint 对本地路径成对申请并释放 reader 租约，跳过远程流', () async {
+    final engine = RustAudioEngine(
+      isAppleOverride: true,
+      loadAudioOverride: (_) async {},
+      crossfadeAudioOverride: (_, _) async {},
+      disposeAudioOverride: () async {},
+      fingerprintOverride: (path) async {
+        expect(
+          gateway.calls,
+          contains('begin:${AppleFileAccessHolder.reader}:/ext/album/fp.flac'),
+        );
+        return 'fp-123';
+      },
+    );
+
+    final fp = await engine.extractFingerprint('/ext/album/fp.flac');
+    expect(fp, 'fp-123');
+    expect(
+      gateway.calls,
+      containsAllInOrder(<String>[
+        'begin:${AppleFileAccessHolder.reader}:/ext/album/fp.flac',
+        'end:${AppleFileAccessHolder.reader}:/ext/album/fp.flac',
+      ]),
+    );
+
+    gateway.calls.clear();
+    final remoteEngine = RustAudioEngine(
+      isAppleOverride: true,
+      loadAudioOverride: (_) async {},
+      crossfadeAudioOverride: (_, _) async {},
+      disposeAudioOverride: () async {},
+      fingerprintOverride: (_) async => 'fp-remote',
+    );
+    expect(
+      await remoteEngine.extractFingerprint('https://example.com/a.flac'),
+      'fp-remote',
+    );
+    expect(gateway.calls, isEmpty);
+
+    await engine.dispose();
+    await remoteEngine.dispose();
+  });
+
+  test('prepareForFileWrite / finishFileWrite 统一经由 AppleFileAccess 管理 writer 租约', () async {
+    final engine = RustAudioEngine(
+      isAppleOverride: true,
+      loadAudioOverride: (_) async {},
+      crossfadeAudioOverride: (_, _) async {},
+      disposeAudioOverride: () async {},
+      prepareForFileWriteOverride: () async {},
+      finishFileWriteOverride: () async {},
+      loadedAudioPathOverride: () => '/ext/album/writing.flac',
+    );
+
+    await engine.prepareForFileWrite();
+    expect(
+      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.writer),
+      equals(<String>{'/ext/album/writing.flac'}),
+    );
+    expect(
+      gateway.calls,
+      contains('begin:${AppleFileAccessHolder.writer}:/ext/album/writing.flac'),
+    );
+
+    // 嵌套调用去重且仅在最外层 finish 时真正释放
+    await engine.prepareForFileWrite();
+    await engine.finishFileWrite();
+    expect(
+      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.writer),
+      equals(<String>{'/ext/album/writing.flac'}),
+    );
+
+    await engine.finishFileWrite();
+    expect(
+      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.writer),
+      isEmpty,
+    );
+    expect(
+      gateway.calls,
+      contains('end:${AppleFileAccessHolder.writer}:/ext/album/writing.flac'),
+    );
+
+    // 未配对 finish 时，dispose 也应兜底清理 writer 租约
+    await engine.prepareForFileWrite();
+    expect(
+      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.writer),
+      isNotEmpty,
+    );
+    await engine.dispose();
+    expect(
+      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.writer),
+      isEmpty,
+    );
+  });
 }

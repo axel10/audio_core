@@ -366,6 +366,23 @@ typedef AudioConverterProgressCallback =
     void Function(ConversionProgress progress);
 
 class AudioConverter {
+  AudioConverter({
+    @visibleForTesting bool? isAppleOverride,
+    @visibleForTesting
+    Future<ConvertResult> Function(ConvertRequest request)? convertFileOverride,
+    @visibleForTesting
+    Future<void> Function(String sourcePath, String targetPath)?
+    copyMetadataOverride,
+  }) : _isAppleOverride = isAppleOverride,
+       _convertFileOverride = convertFileOverride,
+       _copyMetadataOverride = copyMetadataOverride;
+
+  final bool? _isAppleOverride;
+  final Future<ConvertResult> Function(ConvertRequest request)?
+  _convertFileOverride;
+  final Future<void> Function(String sourcePath, String targetPath)?
+  _copyMetadataOverride;
+
   static const MethodChannel _androidSafChannel = MethodChannel(
     'com.example.audio_converter/saf',
   );
@@ -376,7 +393,8 @@ class AudioConverter {
     'my_exoplayer',
   );
 
-  bool get _isApplePlatform => Platform.isIOS || Platform.isMacOS;
+  bool get _isApplePlatform =>
+      _isAppleOverride ?? (Platform.isIOS || Platform.isMacOS);
 
   static const _appleTranscodeWavPrefix = 'audio_core_transcode_apple_';
 
@@ -443,6 +461,9 @@ class AudioConverter {
     ConvertRequest request, {
     AudioConverterProgressCallback? onProgress,
   }) async {
+    if (_convertFileOverride != null) {
+      return _convertFileOverride(request);
+    }
     if (Platform.isAndroid &&
         request.useSystemEncoder &&
         request.outputFormat == AudioFormat.m4a) {
@@ -715,7 +736,7 @@ class AudioConverter {
     AudioConverterProgressCallback? onProgress,
     bool overwrite = false,
   }) async {
-    final request = ConvertRequest.forOutputDirectory(
+    ConvertRequest buildRequest() => ConvertRequest.forOutputDirectory(
       inputPath: inputPath,
       outputDirectory: outputDirectory,
       outputFormat: outputFormat,
@@ -731,18 +752,19 @@ class AudioConverter {
       overwrite: overwrite,
     );
 
-    if (!Platform.isIOS && !Platform.isMacOS) {
-      return convertFile(request, onProgress: onProgress);
+    if (!_isApplePlatform) {
+      return convertFile(buildRequest(), onProgress: onProgress);
     }
 
     final scopedOutputDirectory = outputDirectory.trim();
     if (scopedOutputDirectory.isEmpty) {
       return AppleFileAccess.withRead(
         inputPath,
-        () => convertFile(request, onProgress: onProgress),
+        () => convertFile(buildRequest(), onProgress: onProgress),
       );
     }
 
+    // 先持有输出目录安全作用域，再构造输出路径（避免重名 existsSync 探测在无权限时误判）。
     final outputLease = await AppleFileAccess.hold(
       path: scopedOutputDirectory,
       holder: AppleFileAccessHolder.converter,
@@ -750,7 +772,7 @@ class AudioConverter {
     try {
       return await AppleFileAccess.withRead(
         inputPath,
-        () => convertFile(request, onProgress: onProgress),
+        () => convertFile(buildRequest(), onProgress: onProgress),
       );
     } finally {
       await outputLease.release();
@@ -776,7 +798,7 @@ class AudioConverter {
     AudioCoreController? audioCoreController,
     bool overwrite = false,
   }) async {
-    final requests = inputPaths.map((inputPath) {
+    List<ConvertRequest> buildRequests() => inputPaths.map((inputPath) {
       return ConvertRequest.forOutputDirectory(
         inputPath: inputPath,
         outputDirectory: outputDirectory,
@@ -794,10 +816,31 @@ class AudioConverter {
       );
     }).toList();
 
-    final List<ConvertResult> results;
+    Future<void> copyAllMetadata(
+      List<ConvertRequest> requests,
+      List<ConvertResult> results,
+    ) async {
+      if (!copyMetadata) return;
+      for (var index = 0; index < results.length; index++) {
+        final result = results[index];
+        final metadataPath = (inputPaths.length > index)
+            ? inputPaths[index]
+            : null;
+
+        if (result.success && metadataPath != null) {
+          final targetPath = result.outputPath ?? requests[index].outputPath;
+          await _copyMetadataInternal(
+            sourcePath: metadataPath,
+            targetPath: targetPath,
+            controller: audioCoreController,
+          );
+        }
+      }
+    }
 
     if (Platform.isAndroid && androidOutputDirectory != null) {
-      results = <ConvertResult>[];
+      final requests = buildRequests();
+      final results = <ConvertResult>[];
       for (var index = 0; index < requests.length; index++) {
         final request = requests[index];
         final result = await convertAndSaveToAndroidDirectory(
@@ -828,49 +871,42 @@ class AudioConverter {
           ),
         );
       }
-    } else if (Platform.isIOS || Platform.isMacOS) {
+      await copyAllMetadata(requests, results);
+      return results;
+    }
+
+    if (_isApplePlatform) {
       final scopedOutputDirectory = outputDirectory.trim();
+      Future<List<ConvertResult>> runUnderInputScope() =>
+          AppleFileAccess.withReadMany(inputPaths, () async {
+            final requests = buildRequests();
+            final results = await convertFiles(
+              requests,
+              onProgress: onProgress,
+            );
+            // 元数据复制仍在输入读租约与输出目录租约有效期内执行，避免释放后写标签触发 EPERM。
+            await copyAllMetadata(requests, results);
+            return results;
+          });
+
       if (scopedOutputDirectory.isEmpty) {
-        results = await AppleFileAccess.withReadMany(
-          inputPaths,
-          () => convertFiles(requests, onProgress: onProgress),
-        );
-      } else {
-        final outputLease = await AppleFileAccess.hold(
-          path: scopedOutputDirectory,
-          holder: AppleFileAccessHolder.converter,
-        );
-        try {
-          results = await AppleFileAccess.withReadMany(
-            inputPaths,
-            () => convertFiles(requests, onProgress: onProgress),
-          );
-        } finally {
-          await outputLease.release();
-        }
+        return runUnderInputScope();
       }
-    } else {
-      results = await convertFiles(requests, onProgress: onProgress);
-    }
 
-    if (copyMetadata) {
-      for (var index = 0; index < results.length; index++) {
-        final result = results[index];
-        final metadataPath = (inputPaths.length > index)
-            ? inputPaths[index]
-            : null;
-
-        if (result.success && metadataPath != null) {
-          final targetPath = result.outputPath ?? requests[index].outputPath;
-          await _copyMetadataInternal(
-            sourcePath: metadataPath,
-            targetPath: targetPath,
-            controller: audioCoreController,
-          );
-        }
+      final outputLease = await AppleFileAccess.hold(
+        path: scopedOutputDirectory,
+        holder: AppleFileAccessHolder.converter,
+      );
+      try {
+        return await runUnderInputScope();
+      } finally {
+        await outputLease.release();
       }
     }
 
+    final requests = buildRequests();
+    final results = await convertFiles(requests, onProgress: onProgress);
+    await copyAllMetadata(requests, results);
     return results;
   }
 
@@ -880,6 +916,10 @@ class AudioConverter {
     AudioCoreController? controller,
   }) async {
     if (sourcePath.trim().isEmpty || targetPath.trim().isEmpty) {
+      return;
+    }
+    if (_copyMetadataOverride != null) {
+      await _copyMetadataOverride(sourcePath, targetPath);
       return;
     }
     try {

@@ -1,10 +1,26 @@
 import 'dart:typed_data';
+import '../apple_file_access.dart';
 import '../rust/api/simple_api.dart' as rust;
 import '../track_artwork.dart';
 import '../visualizer_player_controller.dart';
 
 mixin TrackArtworkSupport {
   String normalizeArtworkPath(String path);
+
+  static bool _isLocalFilePath(String path) {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return false;
+    if (trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://') ||
+        trimmed.startsWith('ipod-library://')) {
+      return false;
+    }
+    final schemeSep = trimmed.indexOf('://');
+    if (schemeSep != -1) {
+      return trimmed.startsWith('file://');
+    }
+    return true;
+  }
 
   Future<GeneratedTrackArtwork> generateTrackArtwork({
     required String path,
@@ -14,8 +30,9 @@ mixin TrackArtworkSupport {
     TrackArtworkOptions options = const TrackArtworkOptions(),
   }) async {
     await AudioCoreController.ensureRustLibInitialized();
-    final result = await rust.generateTrackArtwork(
-      path: normalizeArtworkPath(path),
+    final normalizedPath = normalizeArtworkPath(path);
+    Future<rust.TrackArtworkResult> invoke() => rust.generateTrackArtwork(
+      path: normalizedPath,
       artworkBytes: artworkBytes,
       cacheRootPath: normalizeArtworkPath(cacheRootPath),
       saveLargeArtwork: saveLargeArtwork,
@@ -29,6 +46,12 @@ mixin TrackArtworkSupport {
       meshHarmonyStrength: options.meshHarmonyStrength,
       meshVibrancyStrength: options.meshVibrancyStrength,
     );
+
+    final result = (artworkBytes == null &&
+            AppleFileAccess.isSupported &&
+            _isLocalFilePath(normalizedPath))
+        ? await AppleFileAccess.withRead(normalizedPath, invoke)
+        : await invoke();
     return GeneratedTrackArtwork.fromRust(result);
   }
 }

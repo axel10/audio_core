@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:typed_data';
+import '../apple_file_access.dart';
 import '../fft_processor.dart';
 import '../track_artwork.dart';
 import '../rust/api/simple/equalizer.dart';
@@ -182,16 +183,38 @@ abstract class AudioEngine {
   Future<void> removeAllTags({String? path});
 }
 
+bool _isLocalFilePathForRead(String path) {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty) return false;
+  if (trimmed.startsWith('http://') ||
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('ipod-library://')) {
+    return false;
+  }
+  final schemeSep = trimmed.indexOf('://');
+  if (schemeSep != -1) {
+    return trimmed.startsWith('file://');
+  }
+  return true;
+}
+
 Future<List<double>> loadWaveformFromRust({
   required String path,
   required int expectedChunks,
   int sampleStride = 0,
 }) async {
   if (expectedChunks <= 0) return const <double>[];
-  final waveform = await rust.getAudioWaveform(
-    path: path,
-    expectedChunks: BigInt.from(expectedChunks),
-    sampleStride: BigInt.from(sampleStride),
-  );
-  return waveform.toList(growable: false);
+  Future<List<double>> invoke() async {
+    final waveform = await rust.getAudioWaveform(
+      path: path,
+      expectedChunks: BigInt.from(expectedChunks),
+      sampleStride: BigInt.from(sampleStride),
+    );
+    return waveform.toList(growable: false);
+  }
+
+  if (AppleFileAccess.isSupported && _isLocalFilePathForRead(path)) {
+    return AppleFileAccess.withRead(path, invoke);
+  }
+  return invoke();
 }

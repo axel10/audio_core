@@ -23,10 +23,18 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
     @visibleForTesting
     Future<void> Function(String path, int durationMs)? crossfadeAudioOverride,
     @visibleForTesting Future<void> Function()? disposeAudioOverride,
+    @visibleForTesting Future<String?> Function(String path)? fingerprintOverride,
+    @visibleForTesting Future<void> Function()? prepareForFileWriteOverride,
+    @visibleForTesting Future<void> Function()? finishFileWriteOverride,
+    @visibleForTesting String? Function()? loadedAudioPathOverride,
   }) : _isAppleOverride = isAppleOverride,
        _loadAudioOverride = loadAudioOverride,
        _crossfadeAudioOverride = crossfadeAudioOverride,
-       _disposeAudioOverride = disposeAudioOverride;
+       _disposeAudioOverride = disposeAudioOverride,
+       _fingerprintOverride = fingerprintOverride,
+       _prepareForFileWriteOverride = prepareForFileWriteOverride,
+       _finishFileWriteOverride = finishFileWriteOverride,
+       _loadedAudioPathOverride = loadedAudioPathOverride;
 
   static const MethodChannel _appleChannel = MethodChannel('audio_core.player');
 
@@ -35,11 +43,17 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
   final Future<void> Function(String path, int durationMs)?
   _crossfadeAudioOverride;
   final Future<void> Function()? _disposeAudioOverride;
+  final Future<String?> Function(String path)? _fingerprintOverride;
+  final Future<void> Function()? _prepareForFileWriteOverride;
+  final Future<void> Function()? _finishFileWriteOverride;
+  final String? Function()? _loadedAudioPathOverride;
 
   bool get _isApple => _isAppleOverride ?? (Platform.isIOS || Platform.isMacOS);
   final _statusController = StreamController<AudioStatus>.broadcast();
   StreamSubscription? _subscription;
   Timer? _crossfadeCleanupTimer;
+  final List<AppleFileAccessLease> _preparedWriteLeases =
+      <AppleFileAccessLease>[];
   double _currentVolume = 1.0;
 
   static bool _isLocalFilePath(String path) {
@@ -134,6 +148,10 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
     await _statusController.close();
     await _disposeNativeAudio();
     if (_isApple) {
+      while (_preparedWriteLeases.isNotEmpty) {
+        final lease = _preparedWriteLeases.removeLast();
+        await lease.release();
+      }
       await AppleFileAccess.releaseAll(holder: AppleFileAccessHolder.playback);
     }
   }
@@ -391,8 +409,14 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
 
   @override
   Future<String?> extractFingerprint(String path) async {
+    Future<String?> run() => _fingerprintOverride != null
+        ? _fingerprintOverride(path)
+        : rust.getAudioFingerprint(path: path);
     try {
-      return await rust.getAudioFingerprint(path: path);
+      if (_isApple && _isLocalFilePath(path)) {
+        return await AppleFileAccess.withRead(path, run);
+      }
+      return await run();
     } catch (e) {
       return null;
     }
@@ -400,32 +424,38 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
 
   @override
   Future<void> prepareForFileWrite() async {
-    await rust.prepareForFileWrite();
+    if (_prepareForFileWriteOverride != null) {
+      await _prepareForFileWriteOverride();
+    } else {
+      await rust.prepareForFileWrite();
+    }
     if (_isApple) {
-      final currentPath = rust.getLoadedAudioPath();
-      await _amberInvokeMethod('prepareForFileWrite', <String, Object?>{
-        if (currentPath != null) 'path': currentPath,
-      });
+      final currentPath = _loadedAudioPathOverride != null
+          ? _loadedAudioPathOverride()
+          : await rust.getLoadedAudioPath();
+      if (currentPath != null && _isLocalFilePath(currentPath)) {
+        final lease = await AppleFileAccess.hold(
+          path: currentPath,
+          holder: AppleFileAccessHolder.writer,
+        );
+        _preparedWriteLeases.add(lease);
+      }
     }
   }
 
   @override
   Future<void> finishFileWrite() async {
-    await rust.finishFileWrite();
-    if (_isApple) {
-      final currentPath = rust.getLoadedAudioPath();
-      await _amberInvokeMethod('finishFileWrite', <String, Object?>{
-        if (currentPath != null) 'path': currentPath,
-      });
-    }
-  }
-
-  // Helper to handle ignore/suppress method channel invocation if needed
-  Future<T?> _amberInvokeMethod<T>(String method, [dynamic arguments]) async {
     try {
-      return await _appleChannel.invokeMethod<T>(method, arguments);
-    } catch (_) {
-      return null;
+      if (_finishFileWriteOverride != null) {
+        await _finishFileWriteOverride();
+      } else {
+        await rust.finishFileWrite();
+      }
+    } finally {
+      if (_preparedWriteLeases.isNotEmpty) {
+        final lease = _preparedWriteLeases.removeLast();
+        await lease.release();
+      }
     }
   }
 

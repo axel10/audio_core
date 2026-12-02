@@ -523,22 +523,7 @@ final class SecurityScopedFileAccessCoordinator {
   }
 
   static func isCurrentSandboxPath(_ path: String) -> Bool {
-    #if os(iOS)
-    let rawPath = key(forPath: path)
-    let homePath = key(forPath: NSHomeDirectory())
-    if isPath(rawPath, withinDirectory: homePath) {
-      return true
-    }
-    for groupId in appGroupIdentifiers {
-      if let appGroupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId) {
-        let appGroupPath = key(for: appGroupURL)
-        if isPath(rawPath, withinDirectory: appGroupPath) {
-          return true
-        }
-      }
-    }
-    #endif
-    return false
+    return resolveSandboxInternalPath(path) != nil
   }
 
   static func resolveSandboxInternalPath(_ path: String) -> String? {
@@ -553,6 +538,25 @@ final class SecurityScopedFileAccessCoordinator {
         let appGroupPath = key(for: appGroupURL)
         if isPath(rawPath, withinDirectory: appGroupPath) {
           return rawPath
+        }
+      }
+    }
+    #elseif os(macOS)
+    let home = NSHomeDirectory()
+    let isSandboxed = ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+      || home.contains("/Library/Containers/")
+    if isSandboxed {
+      let rawPath = key(forPath: path)
+      let homePath = key(forPath: home)
+      if isPath(rawPath, withinDirectory: homePath) {
+        return rawPath
+      }
+      for groupId in appGroupIdentifiers {
+        if let appGroupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId) {
+          let appGroupPath = key(for: appGroupURL)
+          if isPath(rawPath, withinDirectory: appGroupPath) {
+            return rawPath
+          }
         }
       }
     }
@@ -604,9 +608,30 @@ final class SecurityScopedFileAccessCoordinator {
       return true
     }
 
-    // No usable bookmark yet: the path may still be inside the picker's
-    // authorization window for this process, so start it before saving.
+    // If a working parent bookmark already covers this path, report true
+    // without writing a redundant/unscoped child bookmark that could shadow it.
+    if bookmarkStore.hasParentBookmark(for: path) && probeBookmarkAccess(for: path) {
+      return true
+    }
+
     let url = URL(fileURLWithPath: path)
+    #if os(macOS)
+    // On macOS App Sandbox, Powerbox grants process-level access for paths
+    // returned by NSOpenPanel / Finder open. Calling
+    // `startAccessingSecurityScopedResource()` on a plain `URL(fileURLWithPath:)`
+    // always returns `false`, whereas `bookmarkData(options: [.withSecurityScope])`
+    // succeeds when the process currently has access and throws otherwise.
+    guard bookmarkStore.remember(url: url) else {
+      return false
+    }
+    if probeBookmarkAccess(for: path) {
+      return true
+    }
+    bookmarkStore.forget(path: path)
+    return false
+    #else
+    // iOS: the path may still be inside the picker's authorization window for
+    // this process, so start it before saving.
     let started = scopeProvider.startAccessing(url)
     defer {
       if started {
@@ -614,14 +639,10 @@ final class SecurityScopedFileAccessCoordinator {
       }
     }
     guard started else {
-      // If a parent bookmark already covers this path and works, report true
-      // without writing a redundant/unscoped child bookmark.
-      if bookmarkStore.hasParentBookmark(for: path) {
-        return probeBookmarkAccess(for: path)
-      }
       return false
     }
     return bookmarkStore.remember(url: url)
+    #endif
   }
 
   @discardableResult

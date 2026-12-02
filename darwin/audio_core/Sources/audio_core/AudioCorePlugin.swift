@@ -14,14 +14,15 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     case files
   }
 
-  private static var shared: AudioCorePlugin?
-  private let fileAccess = SecurityScopedFileAccessCoordinator()
+  private static let sharedFileAccess = SecurityScopedFileAccessCoordinator()
+  let fileAccess: SecurityScopedFileAccessCoordinator
   private var channel: FlutterMethodChannel?
   private var appleFileAccessChannel: FlutterMethodChannel?
   private var appleOpenedFilesChannel: FlutterMethodChannel?
   private var converterChannel: FlutterMethodChannel?
   private var pendingPickerResult: FlutterResult?
   private var activePickerMode: ActivePickerMode?
+  private var isOpenedFilesChannelReady = false
   private let conversionQueue = DispatchQueue(
     label: "audio_core.plugin.convert",
     qos: .userInitiated
@@ -30,11 +31,16 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
   private var preparedAccessPaths: [String: Int] = [:]
   private let preparedAccessPathsLock = NSLock()
 
-  /// 冷启动时文档打开可能早于插件注册完成，先攒在这里等 Dart 拉取。
+  /// 冷启动或 Dart 尚未调用 `AppleOpenedFiles.attach()` 时攒下的外部打开路径。
   private static var pendingOpenedPaths: [String] = []
   private static let pendingOpenedPathsLock = NSLock()
 
-  public override init() {
+  public override convenience init() {
+    self.init(fileAccess: Self.sharedFileAccess)
+  }
+
+  init(fileAccess: SecurityScopedFileAccessCoordinator) {
+    self.fileAccess = fileAccess
     super.init()
   }
 
@@ -66,17 +72,10 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
       binaryMessenger: messenger
     )
     
-    let instance: AudioCorePlugin
-    if let oldInstance = shared {
-      debugPrint("[AudioCorePlugin] register: Hot restart detected. Reusing existing plugin instance \(Unmanaged.passUnretained(oldInstance).toOpaque()).")
-      oldInstance.softCleanup()
-      instance = oldInstance
-    } else {
-      let newInstance = AudioCorePlugin()
-      debugPrint("[AudioCorePlugin] register: Created new plugin instance \(Unmanaged.passUnretained(newInstance).toOpaque()).")
-      instance = newInstance
-      shared = instance
-    }
+    // 每个 FlutterEngine / macOS 副窗口创建独立插件实例，绑定各自的 MethodChannel，
+    // 避免多窗口或热重启时互相覆盖通道；所有实例共享同一份进程级 `sharedFileAccess` 账本。
+    let instance = AudioCorePlugin(fileAccess: sharedFileAccess)
+    debugPrint("[AudioCorePlugin] register: Created plugin instance \(Unmanaged.passUnretained(instance).toOpaque()).")
     
     instance.channel = channel
     instance.appleFileAccessChannel = appleFileAccessChannel
@@ -87,7 +86,7 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     registrar.addMethodCallDelegate(instance, channel: appleOpenedFilesChannel)
     registrar.addMethodCallDelegate(instance, channel: converterChannel)
     #if os(iOS)
-    // 文档打开走的是 UIScene 生命周期（`scene(_:openURLContexts:)`），
+    // 文档打开走的是 UIScene 生命周期（冷启动 `willConnectTo` / 热启动 `openURLContexts`），
     // Flutter 的插件生命周期委托只转发 openURL（自定义 scheme），
     // 所以必须额外注册为 scene 委托，否则「文件 app → 用 Vynody 打开」无人接收。
     if #available(iOS 13.0, *) {
@@ -246,8 +245,9 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     #endif
 
     case "getPendingOpenedFiles":
-      // 冷启动阶段由 scene 回调攒下的外部打开路径，Dart 就绪后主动拉取。
-      result(Self.drainPendingOpenedPaths())
+      // 冷启动阶段或 Dart attach 之前由 scene 回调攒下的外部打开路径，
+      // Dart 就绪后主动拉取，并在同一把锁内将通道标记为已就绪，消除竞态丢消息。
+      result(markOpenedFilesChannelReadyAndDrain())
 
     case "beginScopedAccess":
       guard let path = Self.readString(call.arguments, key: "path") else {
@@ -400,30 +400,20 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
   private func cleanup() {
     debugPrint("[AudioCorePlugin] cleanup called for instance \(Unmanaged.passUnretained(self).toOpaque())")
+    // 仅回收本插件实例发起的临时写入锁；切勿调用 `fileAccess.releaseAllAccess()`：
+    // 多窗口（macOS 副窗口关闭）或热重启销毁旧实例时，应用级的曲库 root / 分享 / 播放
+    // 作用域仍归主窗口及共享 `sharedFileAccess` 持有。
     preparedAccessPathsLock.lock()
     for path in preparedAccessPaths.keys {
       fileAccess.releaseAccess(for: path)
     }
     preparedAccessPaths.removeAll()
     preparedAccessPathsLock.unlock()
-    fileAccess.releaseAllAccess()
-    channel = nil
-    appleFileAccessChannel = nil
-    appleOpenedFilesChannel = nil
-    converterChannel = nil
-  }
 
-  private func softCleanup() {
-    debugPrint("[AudioCorePlugin] softCleanup called for instance \(Unmanaged.passUnretained(self).toOpaque())")
-    // 热重启只回收「文件写入锁」这类内核自己发起的临时授权。
-    // 不要调用 releaseAllAccess()：用户授予的曲库 root / 分享目录 / 播放曲目
-    // 属于应用级授权，必须活得比插件实例久，否则每次热重启后曲库都变成 0 首。
-    preparedAccessPathsLock.lock()
-    for path in preparedAccessPaths.keys {
-      fileAccess.releaseAccess(for: path)
-    }
-    preparedAccessPaths.removeAll()
-    preparedAccessPathsLock.unlock()
+    Self.pendingOpenedPathsLock.lock()
+    isOpenedFilesChannelReady = false
+    Self.pendingOpenedPathsLock.unlock()
+
     channel = nil
     appleFileAccessChannel = nil
     appleOpenedFilesChannel = nil
@@ -572,46 +562,40 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
   // MARK: - 外部打开（供 scene 委托使用）
 
-  fileprivate static func appendPendingOpenedPaths(_ paths: [String]) {
-    guard !paths.isEmpty else { return }
-    pendingOpenedPathsLock.lock()
-    pendingOpenedPaths.append(contentsOf: paths)
-    pendingOpenedPathsLock.unlock()
-  }
-
-  fileprivate static func drainPendingOpenedPaths() -> [String] {
-    pendingOpenedPathsLock.lock()
-    defer { pendingOpenedPathsLock.unlock() }
-    let paths = pendingOpenedPaths
-    pendingOpenedPaths.removeAll()
+  func markOpenedFilesChannelReadyAndDrain() -> [String] {
+    Self.pendingOpenedPathsLock.lock()
+    defer { Self.pendingOpenedPathsLock.unlock() }
+    isOpenedFilesChannelReady = true
+    let paths = Self.pendingOpenedPaths
+    Self.pendingOpenedPaths.removeAll()
     return paths
   }
 
-  /// 把已拿到授权的外部路径推给 Dart；通道尚未建好时先攒着等 Dart 拉取。
-  fileprivate func notifyOpenedPaths(_ paths: [String]) {
+  /// 把已拿到授权的外部路径推给 Dart；通道尚未就绪（包括插件已注册但 Dart 尚未
+  /// 调用 `AppleOpenedFiles.attach()` 的窗口期）一律先攒在队列里等 Dart 拉取。
+  func notifyOpenedPaths(_ paths: [String]) {
     guard !paths.isEmpty else { return }
-    guard let appleOpenedFilesChannel else {
-      Self.appendPendingOpenedPaths(paths)
-      return
+    var targetChannel: FlutterMethodChannel?
+    Self.pendingOpenedPathsLock.lock()
+    if isOpenedFilesChannelReady, let activeChannel = appleOpenedFilesChannel {
+      targetChannel = activeChannel
+    } else {
+      Self.pendingOpenedPaths.append(contentsOf: paths)
     }
-    appleOpenedFilesChannel.invokeMethod("onOpenFiles", arguments: paths)
-  }
-}
+    Self.pendingOpenedPathsLock.unlock()
 
-#if os(iOS)
-@available(iOS 13.0, *)
-extension AudioCorePlugin: FlutterSceneLifeCycleDelegate {
-  /// 文档「打开方式 → Vynody」的入口。
-  ///
-  /// 必须在回调内用**原始 URL** 落 bookmark：security scope 只挂在
-  /// 这个 URL 对象上，一旦标准化或降级成路径字符串就再也拿不回来。回调返回后
-  /// 这个 URL 即失效，所以授权动作不能推迟到 Dart 侧再做。
-  /// 临时启动的 scope 随回调结束即释放（不留 `"default"` 占位），后续由播放或
-  /// 扫描链路按各自 holder 正式持有。
-  public func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) -> Bool {
+    if let targetChannel {
+      DispatchQueue.main.async {
+        targetChannel.invokeMethod("onOpenFiles", arguments: paths)
+      }
+    }
+  }
+
+  /// 登记外部传入文件 URL 的持久化书签并投递给 Dart（供冷/热启动 scene 委托与测试共用）。
+  @discardableResult
+  func handleOpenedFileURLs(_ urls: [URL]) -> [String] {
     var paths: [String] = []
-    for context in URLContexts {
-      let url = context.url
+    for url in urls {
       guard url.isFileURL else { continue }
       let started = url.startAccessingSecurityScopedResource()
       defer {
@@ -623,7 +607,51 @@ extension AudioCorePlugin: FlutterSceneLifeCycleDelegate {
       paths.append(url.standardizedFileURL.resolvingSymlinksInPath().path)
     }
     notifyOpenedPaths(paths)
-    return !paths.isEmpty
+    return paths
+  }
+
+  #if DEBUG
+  func debugAttachOpenedFilesChannelForTest(_ channel: FlutterMethodChannel) {
+    self.appleOpenedFilesChannel = channel
+  }
+
+  static func debugResetPendingOpenedPathsForTest() {
+    pendingOpenedPathsLock.lock()
+    pendingOpenedPaths.removeAll()
+    pendingOpenedPathsLock.unlock()
+  }
+  #endif
+}
+
+#if os(iOS)
+@available(iOS 13.0, *)
+extension AudioCorePlugin: FlutterSceneLifeCycleDelegate {
+  /// 冷启动时通过「文件 app → 用 Vynody 打开」进入的入口。
+  public func scene(
+    _ scene: UIScene,
+    willConnectTo session: UISceneSession,
+    options connectionOptions: UIScene.ConnectionOptions?
+  ) -> Bool {
+    guard let urlContexts = connectionOptions?.urlContexts, !urlContexts.isEmpty else {
+      return false
+    }
+    return handleOpenURLContexts(urlContexts)
+  }
+
+  /// 热启动时文档「打开方式 → Vynody」的入口。
+  ///
+  /// 必须在回调内用**原始 URL** 落 bookmark：security scope 只挂在
+  /// 这个 URL 对象上，一旦标准化或降级成路径字符串就再也拿不回来。回调返回后
+  /// 这个 URL 即失效，所以授权动作不能推迟到 Dart 侧再做。
+  /// 临时启动的 scope 随回调结束即释放（不留 `"default"` 占位），后续由播放或
+  /// 扫描链路按各自 holder 正式持有。
+  public func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) -> Bool {
+    return handleOpenURLContexts(URLContexts)
+  }
+
+  private func handleOpenURLContexts(_ URLContexts: Set<UIOpenURLContext>) -> Bool {
+    let urls = URLContexts.map { $0.url }
+    return !handleOpenedFileURLs(urls).isEmpty
   }
 }
 #endif
