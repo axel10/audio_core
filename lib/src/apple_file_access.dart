@@ -32,6 +32,11 @@ abstract interface class AppleFileAccessGateway {
   Future<String?> resolveBookmarkPath(String path);
 
   Future<String?> pickAndAuthorizeDirectory();
+
+  Future<List<String>?> pickAndAuthorizeFiles({
+    List<String>? extensions,
+    bool allowMultiple = false,
+  });
 }
 
 /// 基于 `audio_core.apple_file_access` MethodChannel 的默认网关实现。
@@ -111,6 +116,21 @@ class MethodChannelAppleFileAccessGateway implements AppleFileAccessGateway {
   Future<String?> pickAndAuthorizeDirectory() {
     return channel.invokeMethod<String>('pickAndAuthorizeDirectory');
   }
+
+  @override
+  Future<List<String>?> pickAndAuthorizeFiles({
+    List<String>? extensions,
+    bool allowMultiple = false,
+  }) {
+    return channel.invokeListMethod<String>(
+      'pickAndAuthorizeFiles',
+      <String, Object?>{
+        if (extensions != null && extensions.isNotEmpty)
+          'extensions': extensions,
+        'allowMultiple': allowMultiple,
+      },
+    );
+  }
 }
 
 /// 一次安全作用域占用。由 [AppleFileAccess.hold] 或 [AppleFileAccessManager.hold] 返回，
@@ -187,11 +207,21 @@ class AppleFileAccessManager {
   static String _key(String holder, String path) => '$holder|$path';
 
   static String normalizePath(String path) {
-    if (path.isEmpty) return path;
-    final normalized = p.normalize(path);
-    return normalized.length > 1 && normalized.endsWith(p.separator)
-        ? normalized.substring(0, normalized.length - 1)
-        : normalized;
+    var trimmed = path.trim();
+    if (trimmed.isEmpty) return trimmed;
+    if (trimmed.startsWith('file://')) {
+      try {
+        trimmed = Uri.parse(trimmed).toFilePath();
+      } catch (_) {}
+    }
+    var normalized = p.normalize(trimmed);
+    if (normalized.length > 1 && normalized.endsWith(p.separator)) {
+      normalized = normalized.substring(0, normalized.length - 1);
+    }
+    if (normalized.startsWith('/private/var/')) {
+      normalized = normalized.substring('/private'.length);
+    }
+    return normalized;
   }
 
   void _removeHeldLease(AppleFileAccessLease lease) {
@@ -375,11 +405,19 @@ class AppleFileAccessManager {
     }
   }
 
-  /// 移除指定路径的持久授权，并释放其活跃占用。
+  /// 移除指定路径的持久授权，并级联释放其自身及子路径的活跃占用。
   Future<void> forgetPersistent(String path) async {
     if (!isSupported || path.isEmpty) return;
     final normalized = normalizePath(path);
-    _held.removeWhere((_, lease) => lease.path == normalized);
+    final matchingLeases = _held.values
+        .where(
+          (lease) =>
+              lease.path == normalized || p.isWithin(normalized, lease.path),
+        )
+        .toList(growable: false);
+    for (final lease in matchingLeases) {
+      await lease.release();
+    }
     try {
       await _gateway.forgetPersistentAccess(normalized);
     } catch (e) {
@@ -434,6 +472,25 @@ class AppleFileAccessManager {
     } catch (e) {
       debugPrint('[AppleFileAccess] pickAndAuthorizeDirectory failed: $e');
       return (path: null, denied: false);
+    }
+  }
+
+  /// 弹系统文件选择器并当场拿到原位读写授权（仅 iOS 走原生）。
+  Future<List<String>?> pickAndAuthorizeFiles({
+    List<String>? extensions,
+    bool allowMultiple = false,
+  }) async {
+    if (!_isIOS) {
+      return null;
+    }
+    try {
+      return await _gateway.pickAndAuthorizeFiles(
+        extensions: extensions,
+        allowMultiple: allowMultiple,
+      );
+    } catch (e) {
+      debugPrint('[AppleFileAccess] pickAndAuthorizeFiles failed: $e');
+      return null;
     }
   }
 
@@ -520,6 +577,14 @@ abstract final class AppleFileAccess {
 
   static Future<({String? path, bool denied})> pickAndAuthorizeDirectory() =>
       _instance.pickAndAuthorizeDirectory();
+
+  static Future<List<String>?> pickAndAuthorizeFiles({
+    List<String>? extensions,
+    bool allowMultiple = false,
+  }) => _instance.pickAndAuthorizeFiles(
+    extensions: extensions,
+    allowMultiple: allowMultiple,
+  );
 
   /// 仅测试用：替换底层网关（或恢复默认网关）并清空进程内登记表。
   @visibleForTesting

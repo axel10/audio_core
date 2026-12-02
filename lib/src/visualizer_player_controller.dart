@@ -19,7 +19,6 @@ import 'player_state_snapshot.dart';
 import 'rust/api/simple/reverb.dart';
 import 'equalizer_controller.dart';
 import 'apple_file_access.dart';
-import 'apple_file_access_holder.dart';
 import 'audio_engine/audio_engine_interface.dart';
 import 'audio_engine/android_audio_engine.dart';
 import 'audio_engine/rust_audio_engine.dart';
@@ -578,20 +577,6 @@ class AudioCoreController extends ChangeNotifier
       _stopAfterCurrentTrackPath = null;
     }
 
-    if (Platform.isIOS || Platform.isMacOS) {
-      final uri = Uri.tryParse(track.uri);
-      final isRemote = uri != null &&
-          (uri.scheme == 'http' ||
-              uri.scheme == 'https' ||
-              uri.scheme == 'webdav');
-      if (!isRemote) {
-        await AppleFileAccess.holdExclusive(
-          path: track.uri,
-          holder: AppleFileAccessHolder.playback,
-        );
-      }
-    }
-
     await player.performTransition(
       uri: track.uri,
       autoPlay: autoPlay,
@@ -629,20 +614,6 @@ class AudioCoreController extends ChangeNotifier
       await initialize();
     }
     if (!isInitialized) return;
-
-    if (Platform.isIOS || Platform.isMacOS) {
-      final parsed = Uri.tryParse(uri);
-      final isRemote = parsed != null &&
-          (parsed.scheme == 'http' ||
-              parsed.scheme == 'https' ||
-              parsed.scheme == 'webdav');
-      if (!isRemote) {
-        await AppleFileAccess.holdExclusive(
-          path: uri,
-          holder: AppleFileAccessHolder.playback,
-        );
-      }
-    }
 
     await player.performTransition(
       uri: uri,
@@ -743,20 +714,6 @@ class AudioCoreController extends ChangeNotifier
     }
     if (!isInitialized) return;
 
-    if (Platform.isIOS || Platform.isMacOS) {
-      final uri = Uri.tryParse(track.uri);
-      final isRemote = uri != null &&
-          (uri.scheme == 'http' ||
-              uri.scheme == 'https' ||
-              uri.scheme == 'webdav');
-      if (!isRemote) {
-        await AppleFileAccess.holdExclusive(
-          path: track.uri,
-          holder: AppleFileAccessHolder.playback,
-        );
-      }
-    }
-
     await playlist.insertAndPlayTrack(
       track,
       index: index,
@@ -783,7 +740,7 @@ class AudioCoreController extends ChangeNotifier
     }
     if (!isInitialized) return;
 
-    if (Platform.isIOS || Platform.isMacOS) {
+    if (Platform.isMacOS) {
       for (final path in paths) {
         await AppleFileAccess.registerPersistent(path);
       }

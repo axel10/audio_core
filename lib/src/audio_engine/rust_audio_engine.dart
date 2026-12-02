@@ -17,12 +17,62 @@ import 'flutter_taglib_metadata_bridge.dart';
 import 'track_artwork_support.dart';
 
 class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
+  RustAudioEngine({
+    @visibleForTesting bool? isAppleOverride,
+    @visibleForTesting Future<void> Function(String path)? loadAudioOverride,
+    @visibleForTesting
+    Future<void> Function(String path, int durationMs)? crossfadeAudioOverride,
+    @visibleForTesting Future<void> Function()? disposeAudioOverride,
+  }) : _isAppleOverride = isAppleOverride,
+       _loadAudioOverride = loadAudioOverride,
+       _crossfadeAudioOverride = crossfadeAudioOverride,
+       _disposeAudioOverride = disposeAudioOverride;
+
   static const MethodChannel _appleChannel = MethodChannel('audio_core.player');
 
-  bool get _isApple => Platform.isIOS || Platform.isMacOS;
+  final bool? _isAppleOverride;
+  final Future<void> Function(String path)? _loadAudioOverride;
+  final Future<void> Function(String path, int durationMs)?
+  _crossfadeAudioOverride;
+  final Future<void> Function()? _disposeAudioOverride;
+
+  bool get _isApple => _isAppleOverride ?? (Platform.isIOS || Platform.isMacOS);
   final _statusController = StreamController<AudioStatus>.broadcast();
   StreamSubscription? _subscription;
+  Timer? _crossfadeCleanupTimer;
   double _currentVolume = 1.0;
+
+  static bool _isLocalFilePath(String path) {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return false;
+    if (trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://') ||
+        trimmed.startsWith('ipod-library://')) {
+      return false;
+    }
+    final schemeSep = trimmed.indexOf('://');
+    if (schemeSep != -1) {
+      return trimmed.startsWith('file://');
+    }
+    return true;
+  }
+
+  void _cancelCrossfadeCleanup() {
+    _crossfadeCleanupTimer?.cancel();
+    _crossfadeCleanupTimer = null;
+  }
+
+  Future<void> _acquireExclusivePlaybackLease(String path) async {
+    if (!_isApple) return;
+    if (_isLocalFilePath(path)) {
+      await AppleFileAccess.holdExclusive(
+        path: path,
+        holder: AppleFileAccessHolder.playback,
+      );
+    } else {
+      await AppleFileAccess.releaseAll(holder: AppleFileAccessHolder.playback);
+    }
+  }
 
   @override
   Stream<AudioStatus> get statusStream => _statusController.stream;
@@ -65,28 +115,44 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
     });
   }
 
+  Future<void> _disposeNativeAudio() =>
+      _disposeAudioOverride != null ? _disposeAudioOverride() : rust.disposeAudio();
+
+  Future<void> _loadNativeAudio(String path) => _loadAudioOverride != null
+      ? _loadAudioOverride(path)
+      : rust.loadAudioFile(path: path);
+
+  Future<void> _crossfadeNativeAudio(String path, int durationMs) =>
+      _crossfadeAudioOverride != null
+      ? _crossfadeAudioOverride(path, durationMs)
+      : rust.crossfadeToAudioFile(path: path, durationMs: durationMs);
+
   @override
   Future<void> dispose() async {
+    _cancelCrossfadeCleanup();
     await _subscription?.cancel();
     await _statusController.close();
-    await rust.disposeAudio();
+    await _disposeNativeAudio();
+    if (_isApple) {
+      await AppleFileAccess.releaseAll(holder: AppleFileAccessHolder.playback);
+    }
   }
 
   @override
-  Future<void> stop() {
-    return rust.disposeAudio();
+  Future<void> stop() async {
+    _cancelCrossfadeCleanup();
+    await _disposeNativeAudio();
+    if (_isApple) {
+      await AppleFileAccess.releaseAll(holder: AppleFileAccessHolder.playback);
+    }
   }
 
   @override
   Future<void> load(String path) async {
+    _cancelCrossfadeCleanup();
     try {
-      if (_isApple && path.isNotEmpty) {
-        await AppleFileAccess.holdExclusive(
-          path: path,
-          holder: AppleFileAccessHolder.playback,
-        );
-      }
-      await rust.loadAudioFile(path: path);
+      await _acquireExclusivePlaybackLease(path);
+      await _loadNativeAudio(path);
     } catch (e, st) {
       debugPrint('[RustAudioEngine] loadAudioFile failed for "$path": $e\n$st');
       rethrow;
@@ -99,17 +165,22 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
     Duration duration, {
     Duration? position,
   }) async {
+    _cancelCrossfadeCleanup();
     try {
-      if (_isApple && path.isNotEmpty) {
+      if (_isApple && _isLocalFilePath(path)) {
         await AppleFileAccess.hold(
           path: path,
           holder: AppleFileAccessHolder.playback,
         );
       }
-      await rust.crossfadeToAudioFile(
-        path: path,
-        durationMs: duration.inMilliseconds,
-      );
+      await _crossfadeNativeAudio(path, duration.inMilliseconds);
+      if (_isApple) {
+        final cleanupDelay = duration + const Duration(milliseconds: 150);
+        _crossfadeCleanupTimer = Timer(cleanupDelay, () {
+          _crossfadeCleanupTimer = null;
+          unawaited(_acquireExclusivePlaybackLease(path));
+        });
+      }
     } catch (e, st) {
       debugPrint(
         '[RustAudioEngine] crossfadeToAudioFile failed for "$path": $e\n$st',
@@ -126,9 +197,11 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
     required bool autoPlay,
     double? targetVolume,
   }) async {
+    _cancelCrossfadeCleanup();
     try {
-      if (_isApple && path.isNotEmpty) {
-        await AppleFileAccess.holdExclusive(
+      if (_isApple && _isLocalFilePath(path)) {
+        // 先持有目标曲目而不立刻释放旧曲目，确保旧曲目淡出期间仍有读取权限。
+        await AppleFileAccess.hold(
           path: path,
           holder: AppleFileAccessHolder.playback,
         );
@@ -143,6 +216,7 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
 
       await rust.setAudioVolume(volume: resolvedTargetVolume);
       await rust.loadAudioFile(path: path);
+      await _acquireExclusivePlaybackLease(path);
       if (position != null) {
         await rust.seekAudioMs(positionMs: position.inMilliseconds);
       }

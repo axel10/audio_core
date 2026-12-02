@@ -5,25 +5,32 @@ protocol BookmarkPersisting: AnyObject {
   func saveBookmarks(_ bookmarks: [String: Data])
   func loadFileBookmarkOrder() -> [String]
   func saveFileBookmarkOrder(_ order: [String])
+  func loadMigratedAliases() -> [String: String]
+  func saveMigratedAliases(_ aliases: [String: String])
 }
 
 extension BookmarkPersisting {
   func loadFileBookmarkOrder() -> [String] { [] }
   func saveFileBookmarkOrder(_ order: [String]) {}
+  func loadMigratedAliases() -> [String: String] { [:] }
+  func saveMigratedAliases(_ aliases: [String: String]) {}
 }
 
 final class UserDefaultsBookmarkPersistence: BookmarkPersisting {
   private let storageKey: String
   private let fileOrderStorageKey: String
+  private let migratedAliasesStorageKey: String
   private let defaults: UserDefaults
 
   init(
     storageKey: String = "audio_core.securityScopedBookmarks",
     fileOrderStorageKey: String = "audio_core.securityScopedFileBookmarkOrder",
+    migratedAliasesStorageKey: String = "audio_core.securityScopedMigratedAliases",
     defaults: UserDefaults = .standard
   ) {
     self.storageKey = storageKey
     self.fileOrderStorageKey = fileOrderStorageKey
+    self.migratedAliasesStorageKey = migratedAliasesStorageKey
     self.defaults = defaults
   }
 
@@ -41,6 +48,14 @@ final class UserDefaultsBookmarkPersistence: BookmarkPersisting {
 
   func saveFileBookmarkOrder(_ order: [String]) {
     defaults.set(order, forKey: fileOrderStorageKey)
+  }
+
+  func loadMigratedAliases() -> [String: String] {
+    defaults.dictionary(forKey: migratedAliasesStorageKey) as? [String: String] ?? [:]
+  }
+
+  func saveMigratedAliases(_ aliases: [String: String]) {
+    defaults.set(aliases, forKey: migratedAliasesStorageKey)
   }
 }
 
@@ -122,8 +137,10 @@ final class SecurityScopedBookmarkStore {
   private let persistence: BookmarkPersisting
   private let scopeProvider: SecurityScopeProviding
   private let maxFileBookmarks: Int
+  private let maxMigratedAliases: Int = 200
   private var bookmarks: [String: Data]
   private var fileBookmarkOrder: [String]
+  private var migratedAliases: [String: String]
   private let stateQueue = DispatchQueue(label: "audio_core.security_scoped_bookmark_store")
 
   init(
@@ -137,6 +154,9 @@ final class SecurityScopedBookmarkStore {
     let loadedBookmarks = persistence.loadBookmarks()
     self.bookmarks = loadedBookmarks
     self.fileBookmarkOrder = persistence.loadFileBookmarkOrder().filter { loadedBookmarks[$0] != nil }
+    self.migratedAliases = persistence.loadMigratedAliases().filter { _, target in
+      loadedBookmarks[target] != nil
+    }
   }
 
   /// Resolves the URL for a path.
@@ -163,18 +183,30 @@ final class SecurityScopedBookmarkStore {
       }
 
       // 2. Upward traversal for ancestor directories
+      var trailingComponents: [String] = [candidateURL.lastPathComponent]
       var current = candidateURL.deletingLastPathComponent()
       while current.path != "/" && !current.path.isEmpty && current.pathComponents.count > 1 {
         if let (parentKey, parentBookmarkData) = lookupBookmarkEntryLocked(for: current) {
           if let (resolvedParent, isStale) = try? resolveBookmarkDataLocked(parentBookmarkData, originalKey: parentKey) {
+            let targetURL: URL
+            if Self.bookmarkKey(for: resolvedParent) != Self.bookmarkKey(for: current) {
+              var rebased = resolvedParent
+              for component in trailingComponents.reversed() {
+                rebased.appendPathComponent(component)
+              }
+              targetURL = rebased
+            } else {
+              targetURL = candidateURL
+            }
             return BookmarkResolutionResult(
-              url: candidateURL,
+              url: targetURL,
               parentScopeURL: resolvedParent,
               matchedKey: parentKey,
               isStale: isStale
             )
           }
         }
+        trailingComponents.append(current.lastPathComponent)
         let next = current.deletingLastPathComponent()
         if next.path == current.path { break }
         current = next
@@ -233,7 +265,12 @@ final class SecurityScopedBookmarkStore {
     let directKey = url.path
     let stdKey = url.standardizedFileURL.path
     stateQueue.sync {
-      let keysToRemove: Set<String> = [key, directKey, stdKey]
+      var keysToRemove: Set<String> = [key, directKey, stdKey]
+      for candidate in [key, directKey, stdKey] {
+        if let alt = Self.alternatePrivateVarPath(candidate) {
+          keysToRemove.insert(alt)
+        }
+      }
       var changed = false
       for k in keysToRemove {
         if bookmarks.removeValue(forKey: k) != nil {
@@ -242,21 +279,52 @@ final class SecurityScopedBookmarkStore {
       }
       let prevOrderCount = fileBookmarkOrder.count
       fileBookmarkOrder.removeAll { keysToRemove.contains($0) }
+
+      let prevAliasCount = migratedAliases.count
+      migratedAliases = migratedAliases.filter { aliasKey, targetKey in
+        !keysToRemove.contains(aliasKey) && !keysToRemove.contains(targetKey)
+      }
+
       if changed {
         persistence.saveBookmarks(bookmarks)
       }
       if fileBookmarkOrder.count != prevOrderCount {
         persistence.saveFileBookmarkOrder(fileBookmarkOrder)
       }
+      if migratedAliases.count != prevAliasCount {
+        persistence.saveMigratedAliases(migratedAliases)
+      }
     }
   }
 
-  private func lookupBookmarkEntryLocked(for url: URL) -> (key: String, data: Data)? {
+  private func candidateKeys(for url: URL) -> [String] {
     let key = Self.bookmarkKey(for: url)
-    if let data = bookmarks[key] { return (key, data) }
-    if let data = bookmarks[url.path] { return (url.path, data) }
     let stdPath = url.standardizedFileURL.path
-    if let data = bookmarks[stdPath] { return (stdPath, data) }
+    var result: [String] = []
+    var seen = Set<String>()
+    for raw in [key, url.path, stdPath] {
+      if seen.insert(raw).inserted {
+        result.append(raw)
+      }
+      if let alt = Self.alternatePrivateVarPath(raw), seen.insert(alt).inserted {
+        result.append(alt)
+      }
+    }
+    return result
+  }
+
+  private func lookupBookmarkEntryLocked(for url: URL) -> (key: String, data: Data)? {
+    let candidates = candidateKeys(for: url)
+    for candidate in candidates {
+      if let data = bookmarks[candidate] {
+        return (candidate, data)
+      }
+    }
+    for candidate in candidates {
+      if let targetKey = migratedAliases[candidate], let data = bookmarks[targetKey] {
+        return (targetKey, data)
+      }
+    }
     return nil
   }
 
@@ -300,6 +368,26 @@ final class SecurityScopedBookmarkStore {
       if let oldKey, oldKey != key {
         bookmarks.removeValue(forKey: oldKey)
         fileBookmarkOrder.removeAll { $0 == oldKey }
+
+        let altOldKey = Self.alternatePrivateVarPath(oldKey)
+        for (aliasKey, target) in migratedAliases {
+          if target == oldKey || (altOldKey != nil && target == altOldKey) {
+            migratedAliases[aliasKey] = key
+          }
+        }
+        migratedAliases[oldKey] = key
+        if let altOldKey, altOldKey != key {
+          migratedAliases[altOldKey] = key
+        }
+        migratedAliases.removeValue(forKey: key)
+        if let altKey = Self.alternatePrivateVarPath(key) {
+          migratedAliases.removeValue(forKey: altKey)
+        }
+        while migratedAliases.count > maxMigratedAliases,
+              let evictedAlias = migratedAliases.keys.sorted().first {
+          migratedAliases.removeValue(forKey: evictedAlias)
+        }
+        persistence.saveMigratedAliases(migratedAliases)
       }
 
       // Apply LRU eviction only to single-file bookmarks so directory library roots are never evicted.
@@ -352,6 +440,16 @@ final class SecurityScopedBookmarkStore {
 
   static func bookmarkKey(for url: URL) -> String {
     url.standardizedFileURL.resolvingSymlinksInPath().path
+  }
+
+  static func alternatePrivateVarPath(_ path: String) -> String? {
+    if path.hasPrefix("/private/var/") {
+      return String(path.dropFirst("/private".count))
+    }
+    if path.hasPrefix("/var/") {
+      return "/private" + path
+    }
+    return nil
   }
 }
 
@@ -607,9 +705,35 @@ final class SecurityScopedFileAccessCoordinator {
   }
 
   func forgetPersistentAccess(for path: String) {
-    let key = Self.key(forPath: path)
+    let requestKey = Self.key(forPath: path)
+    let altKey = SecurityScopedBookmarkStore.alternatePrivateVarPath(requestKey)
+    let resolution = try? bookmarkStore.resolveURLDetailed(for: path)
+    let exactMatchedScopeKey: String? = {
+      guard let resolution,
+            resolution.parentScopeURL == nil,
+            resolution.matchedKey != nil else {
+        return nil
+      }
+      return Self.key(for: resolution.url)
+    }()
+
     stateQueue.sync {
-      releaseAllAccessLocked(forKey: key)
+      releaseAllAccessLocked(forKey: requestKey)
+      if let altKey {
+        releaseAllAccessLocked(forKey: altKey)
+      }
+      if let exactMatchedScopeKey {
+        releaseAllAccessLocked(forKey: exactMatchedScopeKey)
+      }
+
+      let activeKeys = Array(activeAccessHolders.keys)
+      for activeKey in activeKeys {
+        if Self.isPath(activeKey, withinDirectory: requestKey) ||
+            (altKey != nil && Self.isPath(activeKey, withinDirectory: altKey!)) ||
+            (exactMatchedScopeKey != nil && Self.isPath(activeKey, withinDirectory: exactMatchedScopeKey!)) {
+          releaseAllAccessLocked(forKey: activeKey)
+        }
+      }
     }
     bookmarkStore.forget(path: path)
   }
@@ -748,4 +872,23 @@ final class SecurityScopedFileAccessCoordinator {
     }
     return key(for: URL(fileURLWithPath: trimmed))
   }
+
+  #if DEBUG
+  @discardableResult
+  func debugForceRememberBookmark(for path: String) -> Bool {
+    let url = URL(fileURLWithPath: path)
+    return bookmarkStore.remember(url: url)
+  }
+
+  func debugVerifyMinimalBookmarkRoundtrip(for path: String) -> String? {
+    let url = URL(fileURLWithPath: path)
+    do {
+      let data = try scopeProvider.createBookmarkData(for: url)
+      let (resolvedURL, _) = try scopeProvider.resolveBookmarkData(data)
+      return resolvedURL.path
+    } catch {
+      return nil
+    }
+  }
+  #endif
 }

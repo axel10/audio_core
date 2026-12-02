@@ -3,11 +3,17 @@ import Foundation
 
 #if os(iOS)
 import Flutter
+import UniformTypeIdentifiers
 #elseif os(macOS)
 import FlutterMacOS
 #endif
 
 public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
+  private enum ActivePickerMode {
+    case directory
+    case files
+  }
+
   private static var shared: AudioCorePlugin?
   private let fileAccess = SecurityScopedFileAccessCoordinator()
   private var channel: FlutterMethodChannel?
@@ -15,6 +21,7 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
   private var appleOpenedFilesChannel: FlutterMethodChannel?
   private var converterChannel: FlutterMethodChannel?
   private var pendingPickerResult: FlutterResult?
+  private var activePickerMode: ActivePickerMode?
   private let conversionQueue = DispatchQueue(
     label: "audio_core.plugin.convert",
     qos: .userInitiated
@@ -173,34 +180,26 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
     case "pickAndAuthorizeDirectory":
       #if os(iOS)
-      if self.pendingPickerResult != nil {
-        result(FlutterError(
-          code: "PICKER_ALREADY_ACTIVE",
-          message: "A directory picker is already active",
-          details: nil
-        ))
-        return
-      }
-      self.pendingPickerResult = result
       let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
-      picker.delegate = self
       picker.allowsMultipleSelection = false
-      var topVC: UIViewController?
-      if let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
-         let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first {
-        topVC = window.rootViewController
-      } else if let window = UIApplication.shared.windows.first(where: { $0.isKeyWindow }) ?? UIApplication.shared.windows.first {
-        topVC = window.rootViewController
-      }
-      while let presented = topVC?.presentedViewController {
-        topVC = presented
-      }
-      if let topVC = topVC {
-        topVC.present(picker, animated: true)
-      } else {
-        result(FlutterError(code: "NO_VIEW_CONTROLLER", message: "Failed to find key window root view controller", details: nil))
-        self.pendingPickerResult = nil
-      }
+      presentDocumentPicker(picker, mode: .directory, result: result)
+      #else
+      result(nil)
+      #endif
+
+    case "pickAndAuthorizeFiles":
+      #if os(iOS)
+      let extensions = Self.readStringArray(call.arguments, key: "extensions") ?? []
+      let allowMultiple = (call.arguments as? [String: Any])?["allowMultiple"] as? Bool ?? false
+      let mappedTypes = extensions
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        .map { $0.hasPrefix(".") ? String($0.dropFirst()) : $0 }
+        .filter { !$0.isEmpty }
+        .compactMap { UTType(filenameExtension: $0) }
+      let contentTypes = mappedTypes.isEmpty ? [UTType.item] : mappedTypes
+      let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: false)
+      picker.allowsMultipleSelection = allowMultiple
+      presentDocumentPicker(picker, mode: .files, result: result)
       #else
       result(nil)
       #endif
@@ -236,6 +235,15 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         return
       }
       result(fileAccess.resolveBookmarkPath(for: path))
+
+    #if DEBUG
+    case "debugVerifyMinimalBookmarkRoundtrip":
+      guard let path = Self.readString(call.arguments, key: "path") else {
+        result(FlutterError(code: "INVALID_ARGUMENT", message: "Path is null", details: nil))
+        return
+      }
+      result(fileAccess.debugVerifyMinimalBookmarkRoundtrip(for: path))
+    #endif
 
     case "getPendingOpenedFiles":
       // 冷启动阶段由 scene 回调攒下的外部打开路径，Dart 就绪后主动拉取。
@@ -517,61 +525,50 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
           return appName
         }
       }
-
-      // Check Application container metadata plist:
-      // Pattern: /var/mobile/Containers/Data/Application/<UUID>/Documents
-      let parentURL = standardized.deletingLastPathComponent()
-      let metadataPlistURL = parentURL.appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
-      if let data = try? Data(contentsOf: metadataPlistURL),
-         let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
-        if let bundleId = plist["MCMMetadataIdentifier"] as? String, !bundleId.isEmpty {
-          return formatBundleIdentifier(bundleId)
-        }
-      }
-
-      // Check Shared AppGroup:
-      // Pattern: /var/mobile/Containers/Shared/AppGroup/<UUID_or_GroupID>/
-      if path.contains("Containers/Shared/AppGroup") {
-        let components = path.components(separatedBy: "/")
-        if let groupIndex = components.firstIndex(of: "AppGroup"), groupIndex + 1 < components.count {
-          let groupId = components[groupIndex + 1]
-          let metadataURL = URL(fileURLWithPath: "/" + components[1...groupIndex + 1].joined(separator: "/")).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
-          if let data = try? Data(contentsOf: metadataURL),
-             let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-             let bundleId = plist["MCMMetadataIdentifier"] as? String, !bundleId.isEmpty {
-            return formatBundleIdentifier(bundleId)
-          }
-          return formatBundleIdentifier(groupId)
-        }
-      }
+      return "Documents"
       #endif
     }
 
     return nil
   }
 
-  private static func formatBundleIdentifier(_ bundleId: String) -> String {
-    var id = bundleId
-    if id.hasPrefix("group.") {
-      id = String(id.dropFirst(6))
+  #if os(iOS)
+  private func presentDocumentPicker(
+    _ picker: UIDocumentPickerViewController,
+    mode: ActivePickerMode,
+    result: @escaping FlutterResult
+  ) {
+    if self.pendingPickerResult != nil {
+      result(FlutterError(
+        code: "PICKER_ALREADY_ACTIVE",
+        message: "A document picker is already active",
+        details: nil
+      ))
+      return
     }
-    var parts = id.components(separatedBy: ".").filter { !$0.isEmpty }
-    if parts.count > 1 {
-      var last = parts.removeLast()
-      if (last.lowercased() == "ios" || last.lowercased() == "app") && !parts.isEmpty {
-        last = parts.removeLast()
-      }
-      if last.lowercased().hasSuffix("-ios") {
-        last = String(last.dropLast(4))
-      } else if last.lowercased().hasSuffix("_ios") {
-        last = String(last.dropLast(4))
-      }
-      if !last.isEmpty {
-        return last
-      }
+    self.pendingPickerResult = result
+    self.activePickerMode = mode
+    picker.delegate = self
+
+    var topVC: UIViewController?
+    if let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
+       let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first {
+      topVC = window.rootViewController
+    } else if let window = UIApplication.shared.windows.first(where: { $0.isKeyWindow }) ?? UIApplication.shared.windows.first {
+      topVC = window.rootViewController
     }
-    return bundleId
+    while let presented = topVC?.presentedViewController {
+      topVC = presented
+    }
+    if let topVC = topVC {
+      topVC.present(picker, animated: true)
+    } else {
+      self.pendingPickerResult = nil
+      self.activePickerMode = nil
+      result(FlutterError(code: "NO_VIEW_CONTROLLER", message: "Failed to find key window root view controller", details: nil))
+    }
   }
+  #endif
 
   // MARK: - 外部打开（供 scene 委托使用）
 
@@ -634,49 +631,70 @@ extension AudioCorePlugin: FlutterSceneLifeCycleDelegate {
 #if os(iOS)
 extension AudioCorePlugin: UIDocumentPickerDelegate {
   public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-    guard let url = urls.first else {
-      pendingPickerResult?(nil)
-      pendingPickerResult = nil
-      return
-    }
-
-    // The security scope lives only in this exact URL object. Standardizing it
-    // (`standardizedFileURL` / `resolvingSymlinksInPath()`) before calling
-    // `startAccessingSecurityScopedResource()` silently kills the grant, and
-    // every later directory listing fails with EPERM. Verify readability and
-    // persist the bookmark from the original URL while scope is active, then
-    // release the temporary picker scope so no `"default"` holder leaks.
-    let started = url.startAccessingSecurityScopedResource()
-    defer {
-      if started {
-        url.stopAccessingSecurityScopedResource()
-      }
-    }
-
-    let path = url.standardizedFileURL.resolvingSymlinksInPath().path
-
-    // Verify instead of assuming: a picked directory we cannot list would show
-    // up in the library as "0 songs" with no explanation.
-    guard Self.isDirectoryReadable(path: path) else {
-      debugPrint("[AudioCorePlugin] picked directory is not readable: \(path)")
-      pendingPickerResult?(FlutterError(
-        code: "DIRECTORY_ACCESS_DENIED",
-        message: path,
-        details: nil
-      ))
-      pendingPickerResult = nil
-      return
-    }
-
-    _ = fileAccess.registerPersistentAccess(for: url)
-
-    pendingPickerResult?(path)
+    let mode = activePickerMode ?? .directory
+    let callback = pendingPickerResult
     pendingPickerResult = nil
+    activePickerMode = nil
+
+    switch mode {
+    case .directory:
+      guard let url = urls.first else {
+        callback?(nil)
+        return
+      }
+
+      // The security scope lives only in this exact URL object. Standardizing it
+      // (`standardizedFileURL` / `resolvingSymlinksInPath()`) before calling
+      // `startAccessingSecurityScopedResource()` silently kills the grant, and
+      // every later directory listing fails with EPERM. Verify readability and
+      // persist the bookmark from the original URL while scope is active, then
+      // release the temporary picker scope so no `"default"` holder leaks.
+      let started = url.startAccessingSecurityScopedResource()
+      defer {
+        if started {
+          url.stopAccessingSecurityScopedResource()
+        }
+      }
+
+      let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+
+      // Verify instead of assuming: a picked directory we cannot list would show
+      // up in the library as "0 songs" with no explanation.
+      guard Self.isDirectoryReadable(path: path) else {
+        debugPrint("[AudioCorePlugin] picked directory is not readable: \(path)")
+        callback?(FlutterError(
+          code: "DIRECTORY_ACCESS_DENIED",
+          message: path,
+          details: nil
+        ))
+        return
+      }
+
+      _ = fileAccess.registerPersistentAccess(for: url)
+      callback?(path)
+
+    case .files:
+      var pickedPaths: [String] = []
+      for url in urls {
+        guard url.isFileURL else { continue }
+        let started = url.startAccessingSecurityScopedResource()
+        defer {
+          if started {
+            url.stopAccessingSecurityScopedResource()
+          }
+        }
+        _ = fileAccess.registerPersistentAccess(for: url)
+        pickedPaths.append(url.standardizedFileURL.resolvingSymlinksInPath().path)
+      }
+      callback?(pickedPaths.isEmpty ? nil : pickedPaths)
+    }
   }
 
   public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-    pendingPickerResult?(nil)
+    let callback = pendingPickerResult
     pendingPickerResult = nil
+    activePickerMode = nil
+    callback?(nil)
   }
 }
 #endif

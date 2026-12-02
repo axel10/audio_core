@@ -929,24 +929,32 @@ class AudioConverter {
   }
 
   Future<String?> pickInputFile({List<String>? allowedExtensions}) async {
+    final extensions =
+        allowedExtensions ??
+        <String>[
+          'aac',
+          'aif',
+          'aiff',
+          'caf',
+          'flac',
+          'm4a',
+          'm4b',
+          'mp4',
+          'mp3',
+          'ogg',
+          'opus',
+          'wav',
+        ];
+    if (Platform.isIOS) {
+      final picked = await AppleFileAccess.pickAndAuthorizeFiles(
+        extensions: extensions,
+        allowMultiple: false,
+      );
+      return (picked == null || picked.isEmpty) ? null : picked.first;
+    }
     final result = await FilePicker.pickFiles(
       type: FileType.custom,
-      allowedExtensions:
-          allowedExtensions ??
-          <String>[
-            'aac',
-            'aif',
-            'aiff',
-            'caf',
-            'flac',
-            'm4a',
-            'm4b',
-            'mp4',
-            'mp3',
-            'ogg',
-            'opus',
-            'wav',
-          ],
+      allowedExtensions: extensions,
       allowMultiple: false,
       withData: false,
     );
@@ -956,24 +964,31 @@ class AudioConverter {
   Future<List<String>?> pickInputFiles({
     List<String>? allowedExtensions,
   }) async {
+    final extensions =
+        allowedExtensions ??
+        <String>[
+          'aac',
+          'aif',
+          'aiff',
+          'caf',
+          'flac',
+          'm4a',
+          'm4b',
+          'mp4',
+          'mp3',
+          'ogg',
+          'opus',
+          'wav',
+        ];
+    if (Platform.isIOS) {
+      return AppleFileAccess.pickAndAuthorizeFiles(
+        extensions: extensions,
+        allowMultiple: true,
+      );
+    }
     final result = await FilePicker.pickFiles(
       type: FileType.custom,
-      allowedExtensions:
-          allowedExtensions ??
-          <String>[
-            'aac',
-            'aif',
-            'aiff',
-            'caf',
-            'flac',
-            'm4a',
-            'm4b',
-            'mp4',
-            'mp3',
-            'ogg',
-            'opus',
-            'wav',
-          ],
+      allowedExtensions: extensions,
       allowMultiple: true,
       withData: false,
     );
