@@ -11,6 +11,7 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
   private static var shared: AudioCorePlugin?
   private let fileAccess = SecurityScopedFileAccessCoordinator()
   private var channel: FlutterMethodChannel?
+  private var appleFileAccessChannel: FlutterMethodChannel?
   private var converterChannel: FlutterMethodChannel?
   private var pendingPickerResult: FlutterResult?
   private let conversionQueue = DispatchQueue(
@@ -40,6 +41,10 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
       name: "audio_core.player",
       binaryMessenger: messenger
     )
+    let appleFileAccessChannel = FlutterMethodChannel(
+      name: "audio_core.apple_file_access",
+      binaryMessenger: messenger
+    )
     let converterChannel = FlutterMethodChannel(
       name: "audio_core.audio_converter",
       binaryMessenger: messenger
@@ -62,8 +67,10 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     }
     
     instance.channel = channel
+    instance.appleFileAccessChannel = appleFileAccessChannel
     instance.converterChannel = converterChannel
     registrar.addMethodCallDelegate(instance, channel: channel)
+    registrar.addMethodCallDelegate(instance, channel: appleFileAccessChannel)
     registrar.addMethodCallDelegate(instance, channel: converterChannel)
     #if os(iOS)
     // 文档打开走的是 UIScene 生命周期（`scene(_:openURLContexts:)`），
@@ -563,11 +570,11 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
   /// 把已拿到授权的外部路径推给 Dart；通道尚未建好时先攒着等 Dart 拉取。
   fileprivate func notifyOpenedPaths(_ paths: [String]) {
     guard !paths.isEmpty else { return }
-    guard let channel else {
+    guard let appleFileAccessChannel else {
       Self.appendPendingOpenedPaths(paths)
       return
     }
-    channel.invokeMethod("onOpenFiles", arguments: paths)
+    appleFileAccessChannel.invokeMethod("onOpenFiles", arguments: paths)
   }
 }
 
@@ -576,15 +583,22 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 extension AudioCorePlugin: FlutterSceneLifeCycleDelegate {
   /// 文档「打开方式 → Vynody」的入口。
   ///
-  /// 必须在回调内用**原始 URL** 打开 scope 并落 bookmark：security scope 只挂在
+  /// 必须在回调内用**原始 URL** 落 bookmark：security scope 只挂在
   /// 这个 URL 对象上，一旦标准化或降级成路径字符串就再也拿不回来。回调返回后
   /// 这个 URL 即失效，所以授权动作不能推迟到 Dart 侧再做。
+  /// 临时启动的 scope 随回调结束即释放（不留 `"default"` 占位），后续由播放或
+  /// 扫描链路按各自 holder 正式持有。
   public func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) -> Bool {
     var paths: [String] = []
     for context in URLContexts {
       let url = context.url
       guard url.isFileURL else { continue }
-      _ = fileAccess.acquireAccess(for: url)
+      let started = url.startAccessingSecurityScopedResource()
+      defer {
+        if started {
+          url.stopAccessingSecurityScopedResource()
+        }
+      }
       _ = fileAccess.registerPersistentAccess(for: url)
       paths.append(url.path)
     }
@@ -606,10 +620,15 @@ extension AudioCorePlugin: UIDocumentPickerDelegate {
     // The security scope lives only in this exact URL object. Standardizing it
     // (`standardizedFileURL` / `resolvingSymlinksInPath()`) before calling
     // `startAccessingSecurityScopedResource()` silently kills the grant, and
-    // every later directory listing fails with EPERM. Start and persist the
-    // bookmark from the original URL first, then derive the path string.
-    _ = fileAccess.acquireAccess(for: url)
-    _ = fileAccess.registerPersistentAccess(for: url)
+    // every later directory listing fails with EPERM. Verify readability and
+    // persist the bookmark from the original URL while scope is active, then
+    // release the temporary picker scope so no `"default"` holder leaks.
+    let started = url.startAccessingSecurityScopedResource()
+    defer {
+      if started {
+        url.stopAccessingSecurityScopedResource()
+      }
+    }
 
     let path = url.standardizedFileURL.resolvingSymlinksInPath().path
 
@@ -625,6 +644,8 @@ extension AudioCorePlugin: UIDocumentPickerDelegate {
       pendingPickerResult = nil
       return
     }
+
+    _ = fileAccess.registerPersistentAccess(for: url)
 
     pendingPickerResult?(path)
     pendingPickerResult = nil

@@ -11,8 +11,6 @@ class MockAudioEngine implements AudioEngine {
       StreamController<AudioStatus>.broadcast();
 
   final List<String> loadedPaths = [];
-  final List<String> registeredPaths = [];
-  final List<String> scopedAccessPaths = [];
   final List<String> playLog = [];
 
   bool isPlaying = false;
@@ -54,44 +52,6 @@ class MockAudioEngine implements AudioEngine {
   Future<void> dispose() async {
     await _statusController.close();
   }
-
-  @override
-  Future<bool> registerPersistentAccess(String path) async {
-    registeredPaths.add(path);
-    return true;
-  }
-
-  @override
-  Future<String?> resolveBookmarkPath(String path) async => null;
-
-  @override
-  Future<bool> beginScopedAccess(String path, {String? holder}) async {
-    scopedAccessPaths.add(path);
-    return true;
-  }
-
-  @override
-  Future<void> endScopedAccess(String path, {String? holder}) async {
-    scopedAccessPaths.remove(path);
-  }
-
-  @override
-  Future<void> releaseScopedAccessHolder(String holder) async {
-    scopedAccessPaths.clear();
-  }
-
-  @override
-  Future<void> forgetPersistentAccess(String path) async {
-    registeredPaths.remove(path);
-  }
-
-  @override
-  Future<bool> hasPersistentAccess(String path) async {
-    return registeredPaths.contains(path);
-  }
-
-  @override
-  Future<List<String>> listPersistentAccessPaths() async => registeredPaths;
 
   @override
   Future<Duration> getDuration() async => currentDuration;

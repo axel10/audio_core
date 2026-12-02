@@ -1,6 +1,7 @@
 library;
 
 export 'src/audio_converter.dart';
+export 'src/apple_file_access.dart';
 export 'src/apple_file_access_holder.dart';
 export 'src/apple_opened_files.dart';
 

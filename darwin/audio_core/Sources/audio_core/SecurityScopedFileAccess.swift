@@ -1,16 +1,111 @@
 import Foundation
 
+protocol BookmarkPersisting: AnyObject {
+  func loadBookmarks() -> [String: Data]
+  func saveBookmarks(_ bookmarks: [String: Data])
+}
+
+final class UserDefaultsBookmarkPersistence: BookmarkPersisting {
+  private let storageKey: String
+  private let defaults: UserDefaults
+
+  init(
+    storageKey: String = "audio_core.securityScopedBookmarks",
+    defaults: UserDefaults = .standard
+  ) {
+    self.storageKey = storageKey
+    self.defaults = defaults
+  }
+
+  func loadBookmarks() -> [String: Data] {
+    defaults.dictionary(forKey: storageKey) as? [String: Data] ?? [:]
+  }
+
+  func saveBookmarks(_ bookmarks: [String: Data]) {
+    defaults.set(bookmarks, forKey: storageKey)
+  }
+}
+
+protocol SecurityScopeProviding: AnyObject {
+  func startAccessing(_ url: URL) -> Bool
+  func stopAccessing(_ url: URL)
+  func createBookmarkData(for url: URL) throws -> Data
+  func resolveBookmarkData(_ data: Data) throws -> (url: URL, isStale: Bool)
+}
+
+final class SystemSecurityScopeProvider: SecurityScopeProviding {
+  func startAccessing(_ url: URL) -> Bool {
+    url.startAccessingSecurityScopedResource()
+  }
+
+  func stopAccessing(_ url: URL) {
+    url.stopAccessingSecurityScopedResource()
+  }
+
+  /// Creates the persisted bookmark data for `url`.
+  ///
+  /// `.minimalBookmark` is the only creation option iOS keeps across launches;
+  /// an empty option set yields a bookmark that resolves to a plain
+  /// (non scoped) URL, and `startAccessingSecurityScopedResource()` then fails
+  /// on every later launch.
+  func createBookmarkData(for url: URL) throws -> Data {
+    #if os(macOS)
+    return try url.bookmarkData(
+      options: [.withSecurityScope],
+      includingResourceValuesForKeys: nil,
+      relativeTo: nil
+    )
+    #else
+    do {
+      return try url.bookmarkData(
+        options: .minimalBookmark,
+        includingResourceValuesForKeys: nil,
+        relativeTo: nil
+      )
+    } catch {
+      return try url.bookmarkData(
+        options: [],
+        includingResourceValuesForKeys: nil,
+        relativeTo: nil
+      )
+    }
+    #endif
+  }
+
+  func resolveBookmarkData(_ data: Data) throws -> (url: URL, isStale: Bool) {
+    var isStale = false
+    #if os(macOS)
+    let resolvedURL = try URL(
+      resolvingBookmarkData: data,
+      options: [.withSecurityScope],
+      relativeTo: nil,
+      bookmarkDataIsStale: &isStale
+    )
+    #else
+    let resolvedURL = try URL(
+      resolvingBookmarkData: data,
+      options: [.withoutUI],
+      relativeTo: nil,
+      bookmarkDataIsStale: &isStale
+    )
+    #endif
+    return (resolvedURL, isStale)
+  }
+}
+
 final class SecurityScopedBookmarkStore {
-  private let storageKey = "audio_core.securityScopedBookmarks"
+  private let persistence: BookmarkPersisting
+  private let scopeProvider: SecurityScopeProviding
   private var bookmarks: [String: Data]
   private let stateQueue = DispatchQueue(label: "audio_core.security_scoped_bookmark_store")
 
-  init() {
-    if let stored = UserDefaults.standard.dictionary(forKey: storageKey) as? [String: Data] {
-      bookmarks = stored
-    } else {
-      bookmarks = [:]
-    }
+  init(
+    persistence: BookmarkPersisting = UserDefaultsBookmarkPersistence(),
+    scopeProvider: SecurityScopeProviding = SystemSecurityScopeProvider()
+  ) {
+    self.persistence = persistence
+    self.scopeProvider = scopeProvider
+    self.bookmarks = persistence.loadBookmarks()
   }
 
   /// Resolves the URL for a path.
@@ -19,13 +114,10 @@ final class SecurityScopedBookmarkStore {
   /// Returns a tuple of (targetURL, resolvedParentScopeURL?).
   func resolveURL(for path: String) throws -> (url: URL, parentScopeURL: URL?) {
     let candidateURL = Self.url(from: path)
-    let key = Self.bookmarkKey(for: candidateURL)
 
     return try stateQueue.sync {
       // 1. Exact match
-      let directKey = candidateURL.path
-      let stdKey = candidateURL.standardizedFileURL.path
-      if let bookmarkData = bookmarks[key] ?? bookmarks[directKey] ?? bookmarks[stdKey] {
+      if let bookmarkData = lookupBookmarkLocked(for: candidateURL) {
         let resolved = try resolveBookmarkDataLocked(bookmarkData)
         return (resolved, nil)
       }
@@ -33,10 +125,7 @@ final class SecurityScopedBookmarkStore {
       // 2. Upward traversal for ancestor directories
       var current = candidateURL.deletingLastPathComponent()
       while current.path != "/" && !current.path.isEmpty && current.pathComponents.count > 1 {
-        let parentKey = Self.bookmarkKey(for: current)
-        let parentDirectKey = current.path
-        let parentStdKey = current.standardizedFileURL.path
-        if let parentBookmarkData = bookmarks[parentKey] ?? bookmarks[parentDirectKey] ?? bookmarks[parentStdKey] {
+        if let parentBookmarkData = lookupBookmarkLocked(for: current) {
           if let resolvedParent = try? resolveBookmarkDataLocked(parentBookmarkData) {
             return (candidateURL, resolvedParent)
           }
@@ -61,11 +150,8 @@ final class SecurityScopedBookmarkStore {
 
   func hasBookmark(for path: String) -> Bool {
     let url = Self.url(from: path)
-    let key = Self.bookmarkKey(for: url)
-    let directKey = url.path
-    let stdKey = url.standardizedFileURL.path
     return stateQueue.sync {
-      bookmarks[key] != nil || bookmarks[directKey] != nil || bookmarks[stdKey] != nil
+      lookupBookmarkLocked(for: url) != nil
     }
   }
 
@@ -74,10 +160,7 @@ final class SecurityScopedBookmarkStore {
     return stateQueue.sync {
       var current = candidateURL.deletingLastPathComponent()
       while current.path != "/" && !current.path.isEmpty && current.pathComponents.count > 1 {
-        let parentKey = Self.bookmarkKey(for: current)
-        let parentDirectKey = current.path
-        let parentStdKey = current.standardizedFileURL.path
-        if bookmarks[parentKey] != nil || bookmarks[parentDirectKey] != nil || bookmarks[parentStdKey] != nil {
+        if lookupBookmarkLocked(for: current) != nil {
           return true
         }
         let next = current.deletingLastPathComponent()
@@ -103,29 +186,27 @@ final class SecurityScopedBookmarkStore {
       bookmarks.removeValue(forKey: key)
       bookmarks.removeValue(forKey: directKey)
       bookmarks.removeValue(forKey: stdKey)
-      UserDefaults.standard.set(bookmarks, forKey: storageKey)
+      persistence.saveBookmarks(bookmarks)
     }
   }
 
+  private func lookupBookmarkLocked(for url: URL) -> Data? {
+    let key = Self.bookmarkKey(for: url)
+    if let data = bookmarks[key] { return data }
+    if let data = bookmarks[url.path] { return data }
+    return bookmarks[url.standardizedFileURL.path]
+  }
+
   private func resolveBookmarkDataLocked(_ bookmarkData: Data) throws -> URL {
-    var isStale = false
-    #if os(macOS)
-    let resolvedURL = try URL(
-      resolvingBookmarkData: bookmarkData,
-      options: [.withSecurityScope],
-      relativeTo: nil,
-      bookmarkDataIsStale: &isStale
-    )
-    #else
-    let resolvedURL = try URL(
-      resolvingBookmarkData: bookmarkData,
-      options: [.withoutUI],
-      relativeTo: nil,
-      bookmarkDataIsStale: &isStale
-    )
-    #endif
+    let (resolvedURL, isStale) = try scopeProvider.resolveBookmarkData(bookmarkData)
 
     if isStale {
+      let started = scopeProvider.startAccessing(resolvedURL)
+      defer {
+        if started {
+          scopeProvider.stopAccessing(resolvedURL)
+        }
+      }
       _ = rememberLocked(url: resolvedURL)
     }
 
@@ -142,48 +223,18 @@ final class SecurityScopedBookmarkStore {
     guard url.isFileURL else { return false }
 
     do {
-      let bookmarkData = try Self.createBookmarkData(for: url)
-      let key1 = Self.bookmarkKey(for: url)
-      let key2 = url.standardizedFileURL.path
-      let key3 = url.path
-      bookmarks[key1] = bookmarkData
-      bookmarks[key2] = bookmarkData
-      bookmarks[key3] = bookmarkData
-      UserDefaults.standard.set(bookmarks, forKey: storageKey)
+      let bookmarkData = try scopeProvider.createBookmarkData(for: url)
+      let key = Self.bookmarkKey(for: url)
+      bookmarks[key] = bookmarkData
+      // Clean up legacy redundant keys if present
+      let stdPath = url.standardizedFileURL.path
+      if stdPath != key { bookmarks.removeValue(forKey: stdPath) }
+      if url.path != key { bookmarks.removeValue(forKey: url.path) }
+      persistence.saveBookmarks(bookmarks)
       return true
     } catch {
       return false
     }
-  }
-
-  /// Creates the persisted bookmark data for `url`.
-  ///
-  /// `.minimalBookmark` is the only creation option iOS keeps across launches;
-  /// an empty option set yields a bookmark that resolves to a plain
-  /// (non scoped) URL, and `startAccessingSecurityScopedResource()` then fails
-  /// on every later launch.
-  private static func createBookmarkData(for url: URL) throws -> Data {
-    #if os(macOS)
-    return try url.bookmarkData(
-      options: [.withSecurityScope],
-      includingResourceValuesForKeys: nil,
-      relativeTo: nil
-    )
-    #else
-    do {
-      return try url.bookmarkData(
-        options: .minimalBookmark,
-        includingResourceValuesForKeys: nil,
-        relativeTo: nil
-      )
-    } catch {
-      return try url.bookmarkData(
-        options: [],
-        includingResourceValuesForKeys: nil,
-        relativeTo: nil
-      )
-    }
-    #endif
   }
 
   private static func url(from path: String) -> URL {
@@ -200,15 +251,13 @@ final class SecurityScopedBookmarkStore {
 }
 
 final class SecurityScopedFileAccessCoordinator {
-  private let bookmarkStore = SecurityScopedBookmarkStore()
+  private let bookmarkStore: SecurityScopedBookmarkStore
+  private let scopeProvider: SecurityScopeProviding
+  private let sandboxChecker: (String) -> Bool
+  private let sandboxPathResolver: (String) -> String?
+  private let fileExistsChecker: (String) -> Bool
+
   /// key → (holder → 引用计数)。
-  ///
-  /// 打开方互不相同：扫描器持 root、播放链路持当前曲目、LAN 分享持分享目录、
-  /// 转码持输入输出。只用一个整数计数时任意一方的结束动作都会减到别人的份额上
-  /// ——分享接收端在 finally 里同时 end 「分享目录」和「落在该目录下的文件」，
-  /// 两次都落到同一个父 scope key，能把扫描器持有的 root 计数打到 0 而提前关闭；
-  /// 反过来播放链路每首歌 +1 又从不归还，让真正的关闭永远减不到 0。
-  /// 按 holder 分账后，只有打开它的那一方才能减掉自己那份，全部归零才真正 stop。
   private var activeAccessHolders: [String: [String: Int]] = [:]
   private var activeAccessURLs: [String: URL] = [:]
   private var startedSecurityScope: [String: Bool] = [:]
@@ -216,6 +265,23 @@ final class SecurityScopedFileAccessCoordinator {
 
   /// 未声明 holder 的调用方（文件写入的临时授权、示例页等）。
   static let defaultAccessHolder = "default"
+
+  init(
+    persistence: BookmarkPersisting = UserDefaultsBookmarkPersistence(),
+    scopeProvider: SecurityScopeProviding = SystemSecurityScopeProvider(),
+    sandboxChecker: @escaping (String) -> Bool = SecurityScopedFileAccessCoordinator.isCurrentSandboxPath,
+    sandboxPathResolver: @escaping (String) -> String? = SecurityScopedFileAccessCoordinator.resolveSandboxInternalPath,
+    fileExistsChecker: @escaping (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+  ) {
+    self.scopeProvider = scopeProvider
+    self.bookmarkStore = SecurityScopedBookmarkStore(
+      persistence: persistence,
+      scopeProvider: scopeProvider
+    )
+    self.sandboxChecker = sandboxChecker
+    self.sandboxPathResolver = sandboxPathResolver
+    self.fileExistsChecker = fileExistsChecker
+  }
 
   static func isCurrentSandboxPath(_ path: String) -> Bool {
     #if os(iOS)
@@ -276,20 +342,22 @@ final class SecurityScopedFileAccessCoordinator {
     return nil
   }
 
-  private static func isSandboxInternalPath(_ path: String) -> Bool {
-    resolveSandboxInternalPath(path) != nil
-  }
-
   func resolveURL(for path: String) throws -> URL {
-    if let resolved = Self.resolveSandboxInternalPath(path) {
+    if let resolved = sandboxPathResolver(path) {
       return URL(fileURLWithPath: resolved)
     }
     let (url, _) = try bookmarkStore.resolveURL(for: path)
     return url
   }
 
+  /// Acquires transient default-holder access for [path] (e.g. file-write sync).
+  ///
+  /// Does NOT persist a bookmark for [path] itself, because when [path] is a
+  /// child file under an authorized parent folder, `url` is a plain path URL
+  /// without a security scope; saving it would shadow the parent's working
+  /// bookmark on subsequent launches.
   func acquireAccess(for path: String) throws -> URL {
-    if let resolved = Self.resolveSandboxInternalPath(path) {
+    if let resolved = sandboxPathResolver(path) {
       return URL(fileURLWithPath: resolved)
     }
 
@@ -298,7 +366,6 @@ final class SecurityScopedFileAccessCoordinator {
       for: parentScopeURL ?? url,
       holder: Self.defaultAccessHolder
     )
-    _ = bookmarkStore.remember(url: url)
     return url
   }
 
@@ -310,22 +377,30 @@ final class SecurityScopedFileAccessCoordinator {
   /// as success — otherwise the library silently scans zero files.
   @discardableResult
   func registerPersistentAccess(for path: String) -> Bool {
-    if Self.isCurrentSandboxPath(path) {
+    if sandboxChecker(path) {
       return true
     }
 
-    if bookmarkStore.hasBookmark(for: path), probeBookmarkAccess(for: path) {
+    if bookmarkStore.hasBookmark(for: path) && probeBookmarkAccess(for: path) {
       return true
     }
 
     // No usable bookmark yet: the path may still be inside the picker's
     // authorization window for this process, so start it before saving.
     let url = URL(fileURLWithPath: path)
-    let started = url.startAccessingSecurityScopedResource()
+    let started = scopeProvider.startAccessing(url)
     defer {
       if started {
-        url.stopAccessingSecurityScopedResource()
+        scopeProvider.stopAccessing(url)
       }
+    }
+    guard started else {
+      // If a parent bookmark already covers this path and works, report true
+      // without writing a redundant/unscoped child bookmark.
+      if bookmarkStore.hasParentBookmark(for: path) {
+        return probeBookmarkAccess(for: path)
+      }
+      return false
     }
     return bookmarkStore.remember(url: url)
   }
@@ -333,23 +408,11 @@ final class SecurityScopedFileAccessCoordinator {
   @discardableResult
   func registerPersistentAccess(for url: URL) -> Bool {
     guard url.isFileURL else { return false }
-    if Self.isCurrentSandboxPath(url.path) {
+    if sandboxChecker(url.path) {
       return true
     }
     // Keep the original URL: any standardization drops the security scope.
     return bookmarkStore.remember(url: url)
-  }
-
-  func acquireAccess(for url: URL) -> URL {
-    guard url.isFileURL else { return url }
-    if let resolved = Self.resolveSandboxInternalPath(url.path) {
-      return URL(fileURLWithPath: resolved)
-    }
-
-    // Same reason as above: never standardize before starting the scope.
-    _ = retainAccess(for: url, holder: Self.defaultAccessHolder)
-    _ = bookmarkStore.remember(url: url)
-    return url
   }
 
   /// Starts a security-scoped access session for [path] on behalf of [holder].
@@ -362,7 +425,7 @@ final class SecurityScopedFileAccessCoordinator {
     for path: String,
     holder: String = SecurityScopedFileAccessCoordinator.defaultAccessHolder
   ) -> Bool {
-    if Self.resolveSandboxInternalPath(path) != nil {
+    if sandboxPathResolver(path) != nil {
       return true
     }
 
@@ -374,17 +437,13 @@ final class SecurityScopedFileAccessCoordinator {
 
   /// Starts the scope for `url` and registers the session only when it really
   /// became active.
-  ///
-  /// A failed attempt is never cached: caches keyed by a failed start would
-  /// prevent a later retry (for example right after the user re-picks the
-  /// folder) from ever succeeding.
   @discardableResult
   private func retainAccess(for url: URL, holder: String) -> Bool {
     let key = Self.key(for: url)
     var started = false
     stateQueue.sync {
       if startedSecurityScope[key] != true {
-        guard url.startAccessingSecurityScopedResource() else { return }
+        guard scopeProvider.startAccessing(url) else { return }
         activeAccessURLs[key] = url
         startedSecurityScope[key] = true
       }
@@ -402,9 +461,9 @@ final class SecurityScopedFileAccessCoordinator {
       return false
     }
     let target = parentScopeURL ?? url
-    let started = target.startAccessingSecurityScopedResource()
+    let started = scopeProvider.startAccessing(target)
     if started {
-      target.stopAccessingSecurityScopedResource()
+      scopeProvider.stopAccessing(target)
     }
     return started
   }
@@ -418,7 +477,7 @@ final class SecurityScopedFileAccessCoordinator {
   }
 
   func hasPersistentAccess(for path: String) -> Bool {
-    if Self.isCurrentSandboxPath(path) {
+    if sandboxChecker(path) {
       return true
     }
     return bookmarkStore.hasBookmark(for: path) || bookmarkStore.hasParentBookmark(for: path)
@@ -430,14 +489,8 @@ final class SecurityScopedFileAccessCoordinator {
 
   /// Resolves a stored security-scoped bookmark for [path] and returns its
   /// current filesystem path when accessible.
-  ///
-  /// When an external app updates in place and iOS rotates its container UUID,
-  /// `URL(resolvingBookmarkData:)` still resolves to the new container path.
-  /// Re-remembering the resolved URL also ensures the new path key has an
-  /// active bookmark for subsequent `beginScopedAccess` / `registerPersistentAccess`
-  /// calls.
   func resolveBookmarkPath(for path: String) -> String? {
-    if Self.resolveSandboxInternalPath(path) != nil {
+    if sandboxPathResolver(path) != nil {
       return nil
     }
     guard bookmarkStore.hasBookmark(for: path) || bookmarkStore.hasParentBookmark(for: path) else {
@@ -447,13 +500,13 @@ final class SecurityScopedFileAccessCoordinator {
       return nil
     }
     let scopeTarget = parentScopeURL ?? url
-    let started = scopeTarget.startAccessingSecurityScopedResource()
+    let started = scopeProvider.startAccessing(scopeTarget)
     defer {
       if started {
-        scopeTarget.stopAccessingSecurityScopedResource()
+        scopeProvider.stopAccessing(scopeTarget)
       }
     }
-    guard started, FileManager.default.fileExists(atPath: url.path) else {
+    guard started, fileExistsChecker(url.path) else {
       return nil
     }
     if parentScopeURL == nil {
@@ -468,7 +521,7 @@ final class SecurityScopedFileAccessCoordinator {
     for path: String,
     holder: String = SecurityScopedFileAccessCoordinator.defaultAccessHolder
   ) {
-    if Self.isCurrentSandboxPath(path) {
+    if sandboxChecker(path) {
       return
     }
     let key: String
@@ -504,11 +557,6 @@ final class SecurityScopedFileAccessCoordinator {
     return try body(url)
   }
 
-  /// 只减「[holder] 自己开的那一份」。
-  ///
-  /// 该 holder 没在这里打开过（或者已经减完）时直接返回：跨 holder 的误释放
-  /// 必须是 no-op，否则会把别人持有的 scope 提前关掉。只有一个 holder 计数
-  /// 归零不算结束，必须全部 holder 都放掉。
   private func releaseAccessLocked(forKey key: String, holder: String) {
     guard var counts = activeAccessHolders[key] else { return }
     guard let current = counts[holder], current > 0 else { return }
@@ -530,7 +578,7 @@ final class SecurityScopedFileAccessCoordinator {
 
   private func releaseAllAccessLocked(forKey key: String) {
     if startedSecurityScope[key] == true, let url = activeAccessURLs[key] {
-      url.stopAccessingSecurityScopedResource()
+      scopeProvider.stopAccessing(url)
     }
 
     activeAccessHolders[key] = nil

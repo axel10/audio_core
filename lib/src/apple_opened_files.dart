@@ -9,7 +9,9 @@ import 'package:flutter/services.dart';
 /// 系统递过来的那个原始 URL 上，回调返回即失效，Dart 侧拿到路径时已经补不回来。
 /// 这里只做两件事：把原生回推的路径转成流；取回冷启动阶段攒下的路径。
 abstract final class AppleOpenedFiles {
-  static const MethodChannel _channel = MethodChannel('audio_core.player');
+  static const MethodChannel _channel = MethodChannel(
+    'audio_core.apple_file_access',
+  );
 
   static final StreamController<List<String>> _events =
       StreamController<List<String>>.broadcast();

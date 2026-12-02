@@ -10,6 +10,7 @@ import '../rust/api/simple/reverb.dart';
 import '../track_metadata.dart';
 import '../track_metadata_update.dart';
 import '../audio_details.dart';
+import '../apple_file_access.dart';
 import '../apple_file_access_holder.dart';
 import 'audio_engine_interface.dart';
 import 'flutter_taglib_metadata_bridge.dart';
@@ -80,8 +81,10 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
   Future<void> load(String path) async {
     try {
       if (_isApple && path.isNotEmpty) {
-        await registerPersistentAccess(path);
-        await beginScopedAccess(path, holder: AppleFileAccessHolder.playback);
+        await AppleFileAccess.hold(
+          path: path,
+          holder: AppleFileAccessHolder.playback,
+        );
       }
       await rust.loadAudioFile(path: path);
     } catch (e, st) {
@@ -98,8 +101,10 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
   }) async {
     try {
       if (_isApple && path.isNotEmpty) {
-        await registerPersistentAccess(path);
-        await beginScopedAccess(path, holder: AppleFileAccessHolder.playback);
+        await AppleFileAccess.hold(
+          path: path,
+          holder: AppleFileAccessHolder.playback,
+        );
       }
       await rust.crossfadeToAudioFile(
         path: path,
@@ -123,8 +128,10 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
   }) async {
     try {
       if (_isApple && path.isNotEmpty) {
-        await registerPersistentAccess(path);
-        await beginScopedAccess(path, holder: AppleFileAccessHolder.playback);
+        await AppleFileAccess.hold(
+          path: path,
+          holder: AppleFileAccessHolder.playback,
+        );
       }
       final resolvedTargetVolume = (targetVolume ?? _currentVolume)
           .clamp(0.0, 1.0)
@@ -257,36 +264,30 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
 
   @override
   Future<Float32List> getAudioPcm({String? path, int sampleStride = 0}) async {
-    // 一次性读取：用完立刻放掉，不要把 default 桶当常驻授权用。
-    final needsScope = _isApple && path != null && path.isNotEmpty;
-    if (needsScope) {
-      await beginScopedAccess(path, holder: AppleFileAccessHolder.reader);
-    }
-    try {
-      return await rust.getAudioPcm(
-        path: path,
-        sampleStride: BigInt.from(sampleStride),
+    if (_isApple && path != null && path.isNotEmpty) {
+      return AppleFileAccess.withRead(
+        path,
+        () => rust.getAudioPcm(
+          path: path,
+          sampleStride: BigInt.from(sampleStride),
+        ),
       );
-    } finally {
-      if (needsScope) {
-        await endScopedAccess(path, holder: AppleFileAccessHolder.reader);
-      }
     }
+    return rust.getAudioPcm(
+      path: path,
+      sampleStride: BigInt.from(sampleStride),
+    );
   }
 
   @override
   Future<int> getAudioPcmChannelCount({String? path}) async {
-    final needsScope = _isApple && path != null && path.isNotEmpty;
-    if (needsScope) {
-      await beginScopedAccess(path, holder: AppleFileAccessHolder.reader);
+    if (_isApple && path != null && path.isNotEmpty) {
+      return AppleFileAccess.withRead(
+        path,
+        () => rust.getAudioPcmChannelCount(path: path),
+      );
     }
-    try {
-      return await rust.getAudioPcmChannelCount(path: path);
-    } finally {
-      if (needsScope) {
-        await endScopedAccess(path, holder: AppleFileAccessHolder.reader);
-      }
-    }
+    return rust.getAudioPcmChannelCount(path: path);
   }
 
   @override
@@ -351,131 +352,6 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
       return await _appleChannel.invokeMethod<T>(method, arguments);
     } catch (_) {
       return null;
-    }
-  }
-
-  @override
-  Future<String?> pickAuthorizedDirectory() async {
-    if (_isApple) {
-      return await _amberInvokeMethod<String>('pickAndAuthorizeDirectory');
-    }
-    return null;
-  }
-
-  @override
-  Future<bool> registerPersistentAccess(String path) async {
-    if (_isApple) {
-      final success = await _amberInvokeMethod<bool>(
-        'registerPersistentAccess',
-        {'path': path},
-      );
-      return success ?? false;
-    }
-    return false;
-  }
-
-  @override
-  Future<void> forgetPersistentAccess(String path) async {
-    if (_isApple) {
-      await _amberInvokeMethod<void>('forgetPersistentAccess', {'path': path});
-    }
-  }
-
-  @override
-  Future<bool> hasPersistentAccess(String path) async {
-    if (_isApple) {
-      final success = await _amberInvokeMethod<bool>('hasPersistentAccess', {
-        'path': path,
-      });
-      return success ?? false;
-    }
-    return false;
-  }
-
-  @override
-  Future<List<String>> listPersistentAccessPaths() async {
-    if (_isApple) {
-      final paths = await _appleChannel.invokeListMethod<String>(
-        'listPersistentAccessPaths',
-      );
-      return paths ?? const <String>[];
-    }
-    return const <String>[];
-  }
-
-  @override
-  Future<String?> resolveBookmarkPath(String path) async {
-    if (_isApple) {
-      return await _amberInvokeMethod<String>('resolveBookmarkPath', {
-        'path': path,
-      });
-    }
-    return null;
-  }
-
-  /// 已向原生申请、尚未释放的占用：holder → 路径集合。仅苹果平台使用。
-  ///
-  /// 原生只能计数，分不清「第二次 begin 是同一次占用的重入」。播放链路
-  /// app → 控制器 → 引擎三层各 begin 一次，而释放只发生一次，计数永远回不到零；
-  /// 分享链路同理。因此在这里做进程内去重：同一 (holder, 路径) 只下发一次
-  /// begin，end 也只下发一次。
-  static final Map<String, Set<String>> _scopedAccessPaths =
-      <String, Set<String>>{};
-
-  static const String _defaultScopedHolder = 'default';
-
-  static String _scopedHolderKey(String? holder) =>
-      (holder == null || holder.isEmpty) ? _defaultScopedHolder : holder;
-
-  @override
-  Future<bool> beginScopedAccess(String path, {String? holder}) async {
-    if (!_isApple) return true;
-
-    final key = _scopedHolderKey(holder);
-    final held = _scopedAccessPaths.putIfAbsent(key, () => <String>{});
-    if (held.contains(path)) return true;
-
-    final success = await _amberInvokeMethod<bool>('beginScopedAccess', {
-      'path': path,
-      'holder': key,
-    });
-    // begin 返回 false 有两种含义：路径本来就在可访问范围内（系统没有为此
-    // 增加引用计数），或系统拒绝。两种情况都不能记成「已持有」，否则后面
-    // 的 end 会去减一份并不存在的额度。
-    if (success != true) return false;
-
-    held.add(path);
-    return true;
-  }
-
-  @override
-  Future<void> endScopedAccess(String path, {String? holder}) async {
-    if (!_isApple) return;
-
-    final key = _scopedHolderKey(holder);
-    final held = _scopedAccessPaths[key];
-    if (held == null || !held.remove(path)) {
-      // 从未真正持有过，不能下发 end：减掉的会是别的调用方或别的 holder 的份额。
-      return;
-    }
-    await _amberInvokeMethod<void>('endScopedAccess', {
-      'path': path,
-      'holder': key,
-    });
-  }
-
-  @override
-  Future<void> releaseScopedAccessHolder(String holder) async {
-    if (!_isApple) return;
-
-    final key = _scopedHolderKey(holder);
-    final held = _scopedAccessPaths.remove(key);
-    if (held == null) return;
-    for (final path in held) {
-      await _amberInvokeMethod<void>('endScopedAccess', {
-        'path': path,
-        'holder': key,
-      });
     }
   }
 

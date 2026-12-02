@@ -540,33 +540,6 @@ class AndroidAudioEngine with TrackArtworkSupport implements AudioEngine {
   }
 
   @override
-  Future<String?> pickAuthorizedDirectory() async => null;
-
-  @override
-  Future<bool> registerPersistentAccess(String path) async => false;
-
-  @override
-  Future<void> forgetPersistentAccess(String path) async {}
-
-  @override
-  Future<bool> hasPersistentAccess(String path) async => false;
-
-  @override
-  Future<List<String>> listPersistentAccessPaths() async => const <String>[];
-
-  @override
-  Future<String?> resolveBookmarkPath(String path) async => null;
-
-  @override
-  Future<bool> beginScopedAccess(String path, {String? holder}) async => true;
-
-  @override
-  Future<void> endScopedAccess(String path, {String? holder}) async {}
-
-  @override
-  Future<void> releaseScopedAccessHolder(String holder) async {}
-
-  @override
   Future<bool> updateTrackMetadata({
     required String path,
     required Map<String, Object?> metadata,

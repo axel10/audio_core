@@ -18,6 +18,7 @@ import 'fft_processor.dart';
 import 'player_state_snapshot.dart';
 import 'rust/api/simple/reverb.dart';
 import 'equalizer_controller.dart';
+import 'apple_file_access.dart';
 import 'apple_file_access_holder.dart';
 import 'audio_engine/audio_engine_interface.dart';
 import 'audio_engine/android_audio_engine.dart';
@@ -584,8 +585,10 @@ class AudioCoreController extends ChangeNotifier
               uri.scheme == 'https' ||
               uri.scheme == 'webdav');
       if (!isRemote) {
-        await registerPersistentAccess(path: track.uri);
-        await beginScopedAccess(path: track.uri, holder: AppleFileAccessHolder.playback);
+        await AppleFileAccess.hold(
+          path: track.uri,
+          holder: AppleFileAccessHolder.playback,
+        );
       }
     }
 
@@ -634,8 +637,10 @@ class AudioCoreController extends ChangeNotifier
               parsed.scheme == 'https' ||
               parsed.scheme == 'webdav');
       if (!isRemote) {
-        await registerPersistentAccess(path: uri);
-        await beginScopedAccess(path: uri, holder: AppleFileAccessHolder.playback);
+        await AppleFileAccess.hold(
+          path: uri,
+          holder: AppleFileAccessHolder.playback,
+        );
       }
     }
 
@@ -745,8 +750,10 @@ class AudioCoreController extends ChangeNotifier
               uri.scheme == 'https' ||
               uri.scheme == 'webdav');
       if (!isRemote) {
-        await registerPersistentAccess(path: track.uri);
-        await beginScopedAccess(path: track.uri, holder: AppleFileAccessHolder.playback);
+        await AppleFileAccess.hold(
+          path: track.uri,
+          holder: AppleFileAccessHolder.playback,
+        );
       }
     }
 
@@ -778,8 +785,10 @@ class AudioCoreController extends ChangeNotifier
 
     if (Platform.isIOS || Platform.isMacOS) {
       for (final path in paths) {
-        await registerPersistentAccess(path: path);
-        await beginScopedAccess(path: path, holder: AppleFileAccessHolder.playback);
+        await AppleFileAccess.hold(
+          path: path,
+          holder: AppleFileAccessHolder.playback,
+        );
       }
     }
 
@@ -1354,69 +1363,6 @@ class AudioCoreController extends ChangeNotifier
     return _engine.getAudioPcm(path: path, sampleStride: sampleStride);
   }
 
-  /// Picks a directory using native security-scoped document picker on iOS/macOS.
-  Future<String?> pickAuthorizedDirectory() async {
-    return _engine.pickAuthorizedDirectory();
-  }
-
-  /// Registers a persistent Apple security-scoped bookmark for [path].
-  ///
-  /// On Apple platforms, this lets the app keep using an external file after
-  /// the current session ends, as long as the file was selected through the
-  /// system file picker at least once.
-  Future<bool> registerPersistentAccess({String? path}) async {
-    final targetPath = _resolvePersistentAccessPath(path);
-    if (targetPath == null) return false;
-    return _engine.registerPersistentAccess(targetPath);
-  }
-
-  /// Forgets a previously saved persistent Apple security-scoped bookmark.
-  Future<void> forgetPersistentAccess({String? path}) async {
-    final targetPath = _resolvePersistentAccessPath(path);
-    if (targetPath == null) return;
-    await _engine.forgetPersistentAccess(targetPath);
-  }
-
-  /// Returns whether the controller has a stored persistent access entry.
-  Future<bool> hasPersistentAccess({String? path}) async {
-    final targetPath = _resolvePersistentAccessPath(path);
-    if (targetPath == null) return false;
-    return _engine.hasPersistentAccess(targetPath);
-  }
-
-  /// Returns all stored persistent access paths known to the Apple backend.
-  Future<List<String>> listPersistentAccessPaths() async {
-    return _engine.listPersistentAccessPaths();
-  }
-
-  /// Resolves the current filesystem path for a stored Apple bookmark.
-  Future<String?> resolveBookmarkPath({String? path}) async {
-    final targetPath = _resolvePersistentAccessPath(path);
-    if (targetPath == null) return null;
-    return _engine.resolveBookmarkPath(targetPath);
-  }
-
-  /// Begins an Apple security-scoped access session for [path].
-  ///
-  /// [holder] 决定这份授权记在谁名下，缺省 `default`；同一次会话的 end 必须
-  /// 传同一个 holder，否则不会真正关闭（详见 [AppleFileAccessHolder]）。
-  Future<bool> beginScopedAccess({required String path, String? holder}) async {
-    final targetPath = _resolvePersistentAccessPath(path);
-    if (targetPath == null) return false;
-    return _engine.beginScopedAccess(targetPath, holder: holder);
-  }
-
-  /// 一次性放掉某个 holder 名下的全部占用（停止播放、清空队列时用）。
-  Future<void> releaseScopedAccessHolder(String holder) =>
-      _engine.releaseScopedAccessHolder(holder);
-
-  /// Ends an Apple security-scoped access session for [path].
-  Future<void> endScopedAccess({required String path, String? holder}) async {
-    final targetPath = _resolvePersistentAccessPath(path);
-    if (targetPath == null) return;
-    await _engine.endScopedAccess(targetPath, holder: holder);
-  }
-
   /// Requests Android audio library permission through the platform bridge.
   Future<bool> ensureAndroidMediaLibraryPermission() async {
     if (!Platform.isAndroid) return false;
@@ -1719,25 +1665,6 @@ class AudioCoreController extends ChangeNotifier
 
     final resolvedTrackPath = _resolveTrackPath(currentTrack).trim();
     return resolvedTrackPath.isEmpty ? null : resolvedTrackPath;
-  }
-
-  String? _resolvePersistentAccessPath(String? path) {
-    final explicitPath = path?.trim();
-    if (explicitPath != null && explicitPath.isNotEmpty) {
-      return explicitPath;
-    }
-
-    final currentPath = player.currentPath?.trim();
-    if (currentPath != null && currentPath.isNotEmpty) {
-      return currentPath;
-    }
-
-    final currentTrack = playlist.currentTrack;
-    if (currentTrack == null) {
-      return null;
-    }
-
-    return _resolveTrackPath(currentTrack).trim();
   }
 
   Future<bool> _isFileOccupied(String filePath) async {

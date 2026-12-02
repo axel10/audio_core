@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import 'package:flutter/foundation.dart';
+import 'apple_file_access.dart';
 import 'apple_file_access_holder.dart';
 import 'visualizer_player_controller.dart';
 import 'rust/api/simple.dart' as rust_api;
@@ -367,9 +368,6 @@ typedef AudioConverterProgressCallback =
 class AudioConverter {
   static const MethodChannel _androidSafChannel = MethodChannel(
     'com.example.audio_converter/saf',
-  );
-  static const MethodChannel _appleFileAccessChannel = MethodChannel(
-    'audio_core.player',
   );
   static const MethodChannel _appleConverterChannel = MethodChannel(
     'audio_core.audio_converter',
@@ -739,20 +737,23 @@ class AudioConverter {
 
     final scopedOutputDirectory = outputDirectory.trim();
     if (scopedOutputDirectory.isEmpty) {
-      return convertFile(request, onProgress: onProgress);
+      return AppleFileAccess.withRead(
+        inputPath,
+        () => convertFile(request, onProgress: onProgress),
+      );
     }
 
-    final beganInputAccess = await _beginScopedAccess(inputPath);
-    final beganOutputAccess = await _beginScopedAccess(scopedOutputDirectory);
+    final outputLease = await AppleFileAccess.hold(
+      path: scopedOutputDirectory,
+      holder: AppleFileAccessHolder.converter,
+    );
     try {
-      return await convertFile(request, onProgress: onProgress);
+      return await AppleFileAccess.withRead(
+        inputPath,
+        () => convertFile(request, onProgress: onProgress),
+      );
     } finally {
-      if (beganOutputAccess) {
-        await _endScopedAccess(scopedOutputDirectory);
-      }
-      if (beganInputAccess) {
-        await _endScopedAccess(inputPath);
-      }
+      await outputLease.release();
     }
   }
 
@@ -830,27 +831,22 @@ class AudioConverter {
     } else if (Platform.isIOS || Platform.isMacOS) {
       final scopedOutputDirectory = outputDirectory.trim();
       if (scopedOutputDirectory.isEmpty) {
-        results = await convertFiles(requests, onProgress: onProgress);
-      } else {
-        final beganOutputAccess = await _beginScopedAccess(
-          scopedOutputDirectory,
+        results = await AppleFileAccess.withReadMany(
+          inputPaths,
+          () => convertFiles(requests, onProgress: onProgress),
         );
-        final beganInputAccesses = <String, bool>{};
-        for (final inputPath in inputPaths) {
-          beganInputAccesses[inputPath] = await _beginScopedAccess(inputPath);
-        }
-
+      } else {
+        final outputLease = await AppleFileAccess.hold(
+          path: scopedOutputDirectory,
+          holder: AppleFileAccessHolder.converter,
+        );
         try {
-          results = await convertFiles(requests, onProgress: onProgress);
+          results = await AppleFileAccess.withReadMany(
+            inputPaths,
+            () => convertFiles(requests, onProgress: onProgress),
+          );
         } finally {
-          if (beganOutputAccess) {
-            await _endScopedAccess(scopedOutputDirectory);
-          }
-          for (final entry in beganInputAccesses.entries) {
-            if (entry.value) {
-              await _endScopedAccess(entry.key);
-            }
-          }
+          await outputLease.release();
         }
       }
     } else {
@@ -985,44 +981,11 @@ class AudioConverter {
   }
 
   Future<String?> pickOutputDirectory() async {
+    if (Platform.isIOS) {
+      final pick = await AppleFileAccess.pickAndAuthorizeDirectory();
+      return pick.path;
+    }
     return FilePicker.getDirectoryPath();
-  }
-
-  Future<bool> _beginScopedAccess(String path) async {
-    if (!Platform.isIOS && !Platform.isMacOS) {
-      return true;
-    }
-
-    try {
-      final bool? result = await _appleFileAccessChannel.invokeMethod<bool>(
-        'beginScopedAccess',
-        <String, Object?>{
-          'path': path,
-          'holder': AppleFileAccessHolder.converter,
-        },
-      );
-      return result ?? false;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<void> _endScopedAccess(String path) async {
-    if (!Platform.isIOS && !Platform.isMacOS) {
-      return;
-    }
-
-    try {
-      await _appleFileAccessChannel.invokeMethod(
-        'endScopedAccess',
-        <String, Object?>{
-          'path': path,
-          'holder': AppleFileAccessHolder.converter,
-        },
-      );
-    } catch (_) {
-      // Best-effort cleanup.
-    }
   }
 
   Future<AndroidOutputDirectory?> pickAndroidOutputDirectory() async {
