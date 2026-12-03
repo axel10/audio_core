@@ -2,8 +2,31 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_taglib/flutter_taglib.dart' as taglib;
+import 'package:scoped_file_access/scoped_file_access.dart';
 
 import 'package:audio_core/src/audio_engine/flutter_taglib_metadata_bridge.dart';
+
+class _MemoryGrantStorage implements GrantKeyValueStorage {
+  String? _raw;
+
+  @override
+  Future<String?> getString(String key) async => _raw;
+
+  @override
+  Future<void> setString(String key, String value) async {
+    _raw = value;
+  }
+}
+
+class _FakeSafHostApi extends AndroidSafHostApi {
+  int? nextFd;
+
+  @override
+  Future<int?> openFileDescriptor({
+    required String uri,
+    required String mode,
+  }) async => nextFd;
+}
 
 void main() {
   group('flutter_taglib metadata bridge', () {
@@ -16,9 +39,40 @@ void main() {
     });
 
     tearDown(() {
+      resetFlutterTaglibFileAccessConfigForTest();
+      ScopedFileAccess.setBackendForTest(null);
+      taglib.TagLibFile.isAndroidOverride = null;
       if (tempDir.existsSync()) {
         tempDir.deleteSync(recursive: true);
       }
+    });
+
+    test('configureFlutterTaglibFileAccess routes batch URI & FD resolution through ScopedFileAccess', () async {
+      final store = AndroidSafGrantStore(storage: _MemoryGrantStorage());
+      await store.saveMapping(
+        '/storage/emulated/0/Music',
+        'content://com.android.externalstorage.documents/tree/primary%3AMusic',
+      );
+      final safApi = _FakeSafHostApi()..nextFd = 123;
+      ScopedFileAccess.setBackendForTest(
+        AndroidScopedFileAccessBackend(safApi: safApi, grantStore: store),
+      );
+      configureFlutterTaglibFileAccess(force: true);
+      taglib.TagLibFile.isAndroidOverride = true;
+
+      final resolvedMap = await taglib.TagLibFile.resolveBatchReadableUris(
+        <String>['/storage/emulated/0/Music/track.flac'],
+      );
+      expect(
+        resolvedMap?['/storage/emulated/0/Music/track.flac'],
+        'content://com.android.externalstorage.documents/tree/primary%3AMusic/document/primary%3AMusic%2Ftrack.flac',
+      );
+
+      final fd = await taglib.TagLibFile.openAndroidFileDescriptorForTest(
+        '/storage/emulated/0/Music/track.flac',
+        mode: 'r',
+      );
+      expect(fd, 123);
     });
 
     test('writing a year only does not also persist a duplicate DATE field', () async {

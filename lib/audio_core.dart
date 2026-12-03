@@ -1,6 +1,8 @@
 library;
 
 export 'src/audio_converter.dart';
+export 'src/audio_engine/flutter_taglib_metadata_bridge.dart'
+    show configureFlutterTaglibFileAccess;
 
 export 'src/rust/api/simple_api.dart'
     hide FadeSettings, FadeMode, TrackMetadataUpdate, AudioDetails;

@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_taglib/flutter_taglib.dart' as taglib;
 import 'package:path/path.dart' as p;
+import 'package:scoped_file_access/scoped_file_access.dart';
 
 import '../rust/api/simple/metadata.dart' as rust;
 import '../track_metadata.dart';
@@ -10,11 +11,33 @@ import '../audio_details.dart';
 
 const String _metadataTypeFlutterTaglib = 'flutter_taglib';
 
+bool _taglibFileAccessConfigured = false;
+
+/// Wires [ScopedFileAccess] into `flutter_taglib`'s URI resolution and Android
+/// file-descriptor hooks so TagLib reads benefit from unified scoped storage
+/// and boundary-safe SAF mapping without duplicating permission logic.
+void configureFlutterTaglibFileAccess({bool force = false}) {
+  if (_taglibFileAccessConfigured && !force) return;
+  taglib.TagLibFile.configureFileAccess(
+    uriResolver: ScopedFileAccess.resolveReadableUri,
+    batchUriResolver: ScopedFileAccess.resolveReadableUris,
+    fileDescriptorOpener: ScopedFileAccess.openFileDescriptor,
+  );
+  _taglibFileAccessConfigured = true;
+}
+
+@visibleForTesting
+void resetFlutterTaglibFileAccessConfigForTest() {
+  _taglibFileAccessConfigured = false;
+  taglib.TagLibFile.configureFileAccess();
+}
+
 Future<TrackMetadata?> readTrackMetadataWithFlutterTaglib(
   String path, {
   String? fallbackMediaUri,
   bool getImage = true,
 }) async {
+  configureFlutterTaglibFileAccess();
   if (!taglib.TagLibFile.isSupported) {
     return null;
   }
@@ -92,6 +115,7 @@ Future<bool> updateTrackMetadataWithFlutterTaglib({
   required Map<String, Object?> metadata,
   String? fallbackMediaUri,
 }) async {
+  configureFlutterTaglibFileAccess();
   if (!taglib.TagLibFile.isSupported) {
     taglib.TagLibFile.lastError = 'TagLib is not supported on this platform';
     debugPrint('[flutter_taglib] ${taglib.TagLibFile.lastError}');
@@ -222,6 +246,7 @@ Future<bool> updateTrackMetadataWithFlutterTaglib({
 Future<List<bool>> updateTrackMetadataBatchWithFlutterTaglib({
   required List<TrackMetadataWriteRequest> requests,
 }) async {
+  configureFlutterTaglibFileAccess();
   if (requests.isEmpty) return const <bool>[];
 
   Map<String, String?>? batchPermissions;
@@ -313,6 +338,7 @@ Future<bool> removeAllTagsWithFlutterTaglib(
   String path, {
   String? fallbackMediaUri,
 }) async {
+  configureFlutterTaglibFileAccess();
   if (!taglib.TagLibFile.isSupported) {
     return false;
   }
@@ -500,6 +526,7 @@ Future<AudioDetails> getAudioDetailsWithFlutterTaglib({
   required String path,
   String? fallbackMediaUri,
 }) async {
+  configureFlutterTaglibFileAccess();
   if (!taglib.TagLibFile.isSupported) {
     throw UnsupportedError('TagLib is not supported on this platform');
   }
