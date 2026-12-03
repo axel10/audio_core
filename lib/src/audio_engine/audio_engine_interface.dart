@@ -227,7 +227,10 @@ Future<List<double>> loadWaveformFromRust({
     return waveform.toList(growable: false);
   }
 
-  if (ScopedFileAccess.usesScopedLeases && _isLocalFilePathForRead(path)) {
+  // withReadAccess 在非 Apple 平台是 no-op，不需要先判平台再决定要不要包。
+  // 保留 _isLocalFilePathForRead：content:// / http:// 这类非本地路径传进
+  // 租约通道没有意义，插件内部也会直接透传。
+  if (_isLocalFilePathForRead(path)) {
     return ScopedFileAccess.withReadAccess(path, invoke);
   }
   return invoke(path);

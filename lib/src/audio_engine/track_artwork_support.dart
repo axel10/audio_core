@@ -48,9 +48,8 @@ mixin TrackArtworkSupport {
           meshVibrancyStrength: options.meshVibrancyStrength,
         );
 
-    final result = (artworkBytes == null &&
-            ScopedFileAccess.usesScopedLeases &&
-            _isLocalFilePath(normalizedPath))
+    // 不再先判平台能力：withReadAccess 在非 Apple 平台是 no-op。
+    final result = (artworkBytes == null && _isLocalFilePath(normalizedPath))
         ? await ScopedFileAccess.withReadAccess(normalizedPath, invoke)
         : await invoke(normalizedPath);
     return GeneratedTrackArtwork.fromRust(result);

@@ -18,7 +18,6 @@ import 'track_artwork_support.dart';
 class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     implements AudioEngine {
   RustAudioEngine({
-    @visibleForTesting bool? isAppleOverride,
     @visibleForTesting Future<void> Function(String path)? loadAudioOverride,
     @visibleForTesting
     Future<void> Function(String path, int durationMs)? crossfadeAudioOverride,
@@ -27,8 +26,7 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     @visibleForTesting Future<void> Function()? prepareForFileWriteOverride,
     @visibleForTesting Future<void> Function()? finishFileWriteOverride,
     @visibleForTesting String? Function()? loadedAudioPathOverride,
-  }) : _isAppleOverride = isAppleOverride,
-       _loadAudioOverride = loadAudioOverride,
+  }) : _loadAudioOverride = loadAudioOverride,
        _crossfadeAudioOverride = crossfadeAudioOverride,
        _disposeAudioOverride = disposeAudioOverride,
        _fingerprintOverride = fingerprintOverride,
@@ -38,7 +36,6 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
 
   static const MethodChannel _appleChannel = MethodChannel('audio_core.player');
 
-  final bool? _isAppleOverride;
   final Future<void> Function(String path)? _loadAudioOverride;
   final Future<void> Function(String path, int durationMs)?
   _crossfadeAudioOverride;
@@ -48,7 +45,6 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
   final Future<void> Function()? _finishFileWriteOverride;
   final String? Function()? _loadedAudioPathOverride;
 
-  bool get _isApple => _isAppleOverride ?? (Platform.isIOS || Platform.isMacOS);
   final _statusController = StreamController<AudioStatus>.broadcast();
   StreamSubscription? _subscription;
   Timer? _crossfadeCleanupTimer;
@@ -146,22 +142,20 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     await _subscription?.cancel();
     await _statusController.close();
     await _disposeNativeAudio();
-    if (_isApple) {
-      while (_preparedWriteLeases.isNotEmpty) {
-        final lease = _preparedWriteLeases.removeLast();
-        await lease.release();
-      }
-      await ScopedFileAccess.releaseHolder(ScopedAccessHolder.playback);
+    // 释放所有写租约与 playback 租约。非 Apple 平台上这些都是 no-op，
+    // 不需要再包一层平台判断——那会让每条生命周期路径都要理解租约模型。
+    while (_preparedWriteLeases.isNotEmpty) {
+      final lease = _preparedWriteLeases.removeLast();
+      await lease.release();
     }
+    await ScopedFileAccess.releaseHolder(ScopedAccessHolder.playback);
   }
 
   @override
   Future<void> stop() async {
     _cancelCrossfadeCleanup();
     await _disposeNativeAudio();
-    if (_isApple) {
-      await ScopedFileAccess.releaseHolder(ScopedAccessHolder.playback);
-    }
+    await ScopedFileAccess.releaseHolder(ScopedAccessHolder.playback);
   }
 
   @override
@@ -184,20 +178,21 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
   }) async {
     _cancelCrossfadeCleanup();
     try {
-      if (_isApple && _isLocalFilePath(path)) {
+      if (_isLocalFilePath(path)) {
         await ScopedFileAccess.hold(
           path,
           holder: ScopedAccessHolder.playback,
         );
       }
       await _crossfadeNativeAudio(path, duration.inMilliseconds);
-      if (_isApple) {
-        final cleanupDelay = duration + const Duration(milliseconds: 150);
-        _crossfadeCleanupTimer = Timer(cleanupDelay, () {
-          _crossfadeCleanupTimer = null;
-          unawaited(_acquireExclusivePlaybackLease(path));
-        });
-      }
+      // 淡出结束后才把独占权收回到新曲目上。非 Apple 平台上
+      // _acquireExclusivePlaybackLease 内部仍是 no-op（hold 返回假租约），
+      // 代价只是一个 150ms 的 Timer，换掉的是「为什么这里要判平台」的解释成本。
+      final cleanupDelay = duration + const Duration(milliseconds: 150);
+      _crossfadeCleanupTimer = Timer(cleanupDelay, () {
+        _crossfadeCleanupTimer = null;
+        unawaited(_acquireExclusivePlaybackLease(path));
+      });
     } catch (e, st) {
       debugPrint(
         '[RustAudioEngine] crossfadeToAudioFile failed for "$path": $e\n$st',
@@ -216,7 +211,7 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
   }) async {
     _cancelCrossfadeCleanup();
     try {
-      if (_isApple && _isLocalFilePath(path)) {
+      if (_isLocalFilePath(path)) {
         // 先持有目标曲目而不立刻释放旧曲目，确保旧曲目淡出期间仍有读取权限。
         await ScopedFileAccess.hold(
           path,
@@ -355,7 +350,9 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
 
   @override
   Future<Float32List> getAudioPcm({String? path, int sampleStride = 0}) async {
-    if (_isApple && path != null && path.isNotEmpty) {
+    // 不再判平台：withReadAccess 在非 Apple 是 no-op；仍然只对本地路径包，
+    // 远程 URL 走租约通道没有意义。
+    if (path != null && path.isNotEmpty && _isLocalFilePath(path)) {
       return ScopedFileAccess.withReadAccess(
         path,
         (readablePath) => rust.getAudioPcm(
@@ -372,7 +369,7 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
 
   @override
   Future<int> getAudioPcmChannelCount({String? path}) async {
-    if (_isApple && path != null && path.isNotEmpty) {
+    if (path != null && path.isNotEmpty && _isLocalFilePath(path)) {
       return ScopedFileAccess.withReadAccess(
         path,
         (readablePath) => rust.getAudioPcmChannelCount(path: readablePath),
@@ -412,7 +409,7 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
         ? _fingerprintOverride(targetPath)
         : rust.getAudioFingerprint(path: targetPath);
     try {
-      if (_isApple && _isLocalFilePath(path)) {
+      if (_isLocalFilePath(path)) {
         return await ScopedFileAccess.withReadAccess(path, run);
       }
       return await run(path);
@@ -428,17 +425,17 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     } else {
       await rust.prepareForFileWrite();
     }
-    if (_isApple) {
-      final currentPath = _loadedAudioPathOverride != null
-          ? _loadedAudioPathOverride()
-          : await rust.getLoadedAudioPath();
-      if (currentPath != null && _isLocalFilePath(currentPath)) {
-        final lease = await ScopedFileAccess.hold(
-          currentPath,
-          holder: ScopedAccessHolder.writer,
-        );
-        _preparedWriteLeases.add(lease);
-      }
+    // 写当前曲目时额外持有 writer 租约。非 Apple 平台上 hold 返回假租约、
+    // release 是 no-op，所以这里不需要判平台。
+    final currentPath = _loadedAudioPathOverride != null
+        ? _loadedAudioPathOverride()
+        : await rust.getLoadedAudioPath();
+    if (currentPath != null && _isLocalFilePath(currentPath)) {
+      final lease = await ScopedFileAccess.hold(
+        currentPath,
+        holder: ScopedAccessHolder.writer,
+      );
+      _preparedWriteLeases.add(lease);
     }
   }
 

@@ -71,7 +71,6 @@ void main() {
 
   test('load 独占持有当前本地曲目，切到远程流时释放本地 playback 租约', () async {
     final engine = RustAudioEngine(
-      isAppleOverride: true,
       loadAudioOverride: (_) async {},
       crossfadeAudioOverride: (_, _) async {},
       disposeAudioOverride: () async {},
@@ -104,7 +103,6 @@ void main() {
 
   test('crossfade 期间双曲目同时持有 playback 租约，淡入完成后自动释放旧曲目', () async {
     final engine = RustAudioEngine(
-      isAppleOverride: true,
       loadAudioOverride: (_) async {},
       crossfadeAudioOverride: (_, _) async {},
       disposeAudioOverride: () async {},
@@ -139,7 +137,6 @@ void main() {
 
   test('extractFingerprint 对本地路径成对申请并释放 reader 租约，跳过远程流', () async {
     final engine = RustAudioEngine(
-      isAppleOverride: true,
       loadAudioOverride: (_) async {},
       crossfadeAudioOverride: (_, _) async {},
       disposeAudioOverride: () async {},
@@ -164,7 +161,6 @@ void main() {
 
     hostApi.calls.clear();
     final remoteEngine = RustAudioEngine(
-      isAppleOverride: true,
       loadAudioOverride: (_) async {},
       crossfadeAudioOverride: (_, _) async {},
       disposeAudioOverride: () async {},
@@ -182,7 +178,6 @@ void main() {
 
   test('prepareForFileWrite / finishFileWrite 统一经由 ScopedFileAccess 管理 writer 租约', () async {
     final engine = RustAudioEngine(
-      isAppleOverride: true,
       loadAudioOverride: (_) async {},
       crossfadeAudioOverride: (_, _) async {},
       disposeAudioOverride: () async {},
