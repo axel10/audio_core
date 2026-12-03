@@ -5,6 +5,10 @@ import 'package:scoped_file_access/testing.dart';
 
 class _PlaybackRecordingHostApi extends AppleFileAccessHostApi {
   final List<String> calls = <String>[];
+  final Map<String, Set<String>> activeByHolder = <String, Set<String>>{};
+  final Map<String, int> lastGenByHolder = <String, int>{};
+  final List<String> forceRefreshCalls = <String>[];
+  Duration? syncDelay;
 
   @override
   Future<AppleDirectoryPickResult> pickAndAuthorizeDirectory() async =>
@@ -39,12 +43,53 @@ class _PlaybackRecordingHostApi extends AppleFileAccessHostApi {
   @override
   Future<bool> beginScopedAccess(String path, String holder) async {
     calls.add('begin:$holder:$path');
+    activeByHolder.putIfAbsent(holder, () => <String>{}).add(path);
     return true;
   }
 
   @override
   Future<void> endScopedAccess(String path, String holder) async {
     calls.add('end:$holder:$path');
+    activeByHolder[holder]?.remove(path);
+  }
+
+  @override
+  Future<List<String>> syncHolderPaths(
+    String holder,
+    List<String> paths,
+    int generation,
+  ) async {
+    calls.add('sync:$holder:$generation:${paths.join(",")}');
+    if (syncDelay != null) {
+      await Future<void>.delayed(syncDelay!);
+    }
+    final lastGen = lastGenByHolder[holder];
+    if (lastGen != null && generation < lastGen) {
+      return const <String>[];
+    }
+    lastGenByHolder[holder] = generation;
+    final current = activeByHolder.putIfAbsent(holder, () => <String>{});
+    final desired = paths.toSet();
+    for (final p in desired) {
+      if (!current.contains(p)) {
+        calls.add('begin:$holder:$p');
+        current.add(p);
+      }
+    }
+    for (final stale in current.where((p) => !desired.contains(p)).toList()) {
+      calls.add('end:$holder:$stale');
+      current.remove(stale);
+    }
+    return const <String>[];
+  }
+
+  @override
+  Future<List<String>> refreshActiveScopes() async => const <String>[];
+
+  @override
+  Future<bool> forceRefreshScope(String path) async {
+    forceRefreshCalls.add(path);
+    return true;
   }
 
   @override
@@ -226,5 +271,56 @@ void main() {
       ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.writer),
       isEmpty,
     );
+  });
+
+  test('crossfade 期间快速切歌时旧清理定时器不得误释放新曲目 playback 租约', () async {
+    hostApi.syncDelay = const Duration(milliseconds: 10);
+    final engine = RustAudioEngine(
+      loadAudioOverride: (_) async {},
+      crossfadeAudioOverride: (_, _) async {},
+      disposeAudioOverride: () async {},
+    );
+
+    await engine.load('/ext/album/A.flac');
+    await engine.crossfade('/ext/album/B.flac', const Duration(milliseconds: 40));
+    // 淡出尚未结束即快速切换到 C
+    await engine.load('/ext/album/C.flac');
+
+    await Future<void>.delayed(const Duration(milliseconds: 260));
+
+    expect(
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.playback),
+      equals(<String>{'/ext/album/C.flac'}),
+    );
+    expect(
+      hostApi.activeByHolder[ScopedAccessHolder.playback.id],
+      equals(<String>{'/ext/album/C.flac'}),
+    );
+
+    await engine.dispose();
+  });
+
+  test('load 首次失败时触发 forceRefreshScope 并自动重试成功', () async {
+    var attempts = 0;
+    final engine = RustAudioEngine(
+      loadAudioOverride: (_) async {
+        attempts++;
+        if (attempts == 1) {
+          throw StateError('Permission denied');
+        }
+      },
+      crossfadeAudioOverride: (_, _) async {},
+      disposeAudioOverride: () async {},
+    );
+
+    await engine.load('/ext/album/revoked.flac');
+    expect(attempts, 2);
+    expect(hostApi.forceRefreshCalls, ['/ext/album/revoked.flac']);
+    expect(
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.playback),
+      equals(<String>{'/ext/album/revoked.flac'}),
+    );
+
+    await engine.dispose();
   });
 }
