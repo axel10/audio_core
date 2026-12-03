@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_taglib/flutter_taglib.dart' as taglib;
 import 'package:path/path.dart' as p;
@@ -539,8 +538,7 @@ Future<AudioDetails> getAudioDetailsWithFlutterTaglib({
 
     try {
       final info = file.audioInfo;
-      final fileObj = File(candidate);
-      final fileSize = fileObj.existsSync() ? fileObj.lengthSync() : 0;
+      final fileSize = (await ScopedFileAccess.stat(candidate))?.size ?? 0;
 
       final detectedFormat = (file.format ?? info.format)?.trim().toLowerCase();
       String formatName = '';

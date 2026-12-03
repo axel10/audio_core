@@ -52,36 +52,16 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
       <ScopedAccessLease>[];
   double _currentVolume = 1.0;
 
-  static bool _isLocalFilePath(String path) {
-    final trimmed = path.trim();
-    if (trimmed.isEmpty) return false;
-    if (trimmed.startsWith('http://') ||
-        trimmed.startsWith('https://') ||
-        trimmed.startsWith('ipod-library://')) {
-      return false;
-    }
-    final schemeSep = trimmed.indexOf('://');
-    if (schemeSep != -1) {
-      return trimmed.startsWith('file://');
-    }
-    return true;
-  }
-
   void _cancelCrossfadeCleanup() {
     _crossfadeCleanupTimer?.cancel();
     _crossfadeCleanupTimer = null;
   }
 
-  Future<void> _acquireExclusivePlaybackLease(String path) async {
-    if (_isLocalFilePath(path)) {
-      await ScopedFileAccess.holdExclusive(
+  Future<void> _acquireExclusivePlaybackLease(String path) =>
+      ScopedFileAccess.holdExclusive(
         path,
         holder: ScopedAccessHolder.playback,
       );
-    } else {
-      await ScopedFileAccess.releaseHolder(ScopedAccessHolder.playback);
-    }
-  }
 
   @override
   Stream<AudioStatus> get statusStream => _statusController.stream;
@@ -178,12 +158,10 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
   }) async {
     _cancelCrossfadeCleanup();
     try {
-      if (_isLocalFilePath(path)) {
-        await ScopedFileAccess.hold(
-          path,
-          holder: ScopedAccessHolder.playback,
-        );
-      }
+      await ScopedFileAccess.hold(
+        path,
+        holder: ScopedAccessHolder.playback,
+      );
       await _crossfadeNativeAudio(path, duration.inMilliseconds);
       // 淡出结束后才把独占权收回到新曲目上。非 Apple 平台上
       // _acquireExclusivePlaybackLease 内部仍是 no-op（hold 返回假租约），
@@ -211,13 +189,11 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
   }) async {
     _cancelCrossfadeCleanup();
     try {
-      if (_isLocalFilePath(path)) {
-        // 先持有目标曲目而不立刻释放旧曲目，确保旧曲目淡出期间仍有读取权限。
-        await ScopedFileAccess.hold(
-          path,
-          holder: ScopedAccessHolder.playback,
-        );
-      }
+      // 先持有目标曲目而不立刻释放旧曲目，确保旧曲目淡出期间仍有读取权限。
+      await ScopedFileAccess.hold(
+        path,
+        holder: ScopedAccessHolder.playback,
+      );
       final resolvedTargetVolume = (targetVolume ?? _currentVolume)
           .clamp(0.0, 1.0)
           .toDouble();
@@ -350,9 +326,7 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
 
   @override
   Future<Float32List> getAudioPcm({String? path, int sampleStride = 0}) async {
-    // 不再判平台：withReadAccess 在非 Apple 是 no-op；仍然只对本地路径包，
-    // 远程 URL 走租约通道没有意义。
-    if (path != null && path.isNotEmpty && _isLocalFilePath(path)) {
+    if (path != null && path.isNotEmpty) {
       return ScopedFileAccess.withReadAccess(
         path,
         (readablePath) => rust.getAudioPcm(
@@ -369,7 +343,7 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
 
   @override
   Future<int> getAudioPcmChannelCount({String? path}) async {
-    if (path != null && path.isNotEmpty && _isLocalFilePath(path)) {
+    if (path != null && path.isNotEmpty) {
       return ScopedFileAccess.withReadAccess(
         path,
         (readablePath) => rust.getAudioPcmChannelCount(path: readablePath),
@@ -409,10 +383,7 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
         ? _fingerprintOverride(targetPath)
         : rust.getAudioFingerprint(path: targetPath);
     try {
-      if (_isLocalFilePath(path)) {
-        return await ScopedFileAccess.withReadAccess(path, run);
-      }
-      return await run(path);
+      return await ScopedFileAccess.withReadAccess(path, run);
     } catch (e) {
       return null;
     }
@@ -430,7 +401,7 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     final currentPath = _loadedAudioPathOverride != null
         ? _loadedAudioPathOverride()
         : await rust.getLoadedAudioPath();
-    if (currentPath != null && _isLocalFilePath(currentPath)) {
+    if (currentPath != null && currentPath.isNotEmpty) {
       final lease = await ScopedFileAccess.hold(
         currentPath,
         holder: ScopedAccessHolder.writer,

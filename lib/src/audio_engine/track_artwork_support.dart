@@ -7,21 +7,6 @@ import '../visualizer_player_controller.dart';
 mixin TrackArtworkSupport {
   String normalizeArtworkPath(String path);
 
-  static bool _isLocalFilePath(String path) {
-    final trimmed = path.trim();
-    if (trimmed.isEmpty) return false;
-    if (trimmed.startsWith('http://') ||
-        trimmed.startsWith('https://') ||
-        trimmed.startsWith('ipod-library://')) {
-      return false;
-    }
-    final schemeSep = trimmed.indexOf('://');
-    if (schemeSep != -1) {
-      return trimmed.startsWith('file://');
-    }
-    return true;
-  }
-
   Future<GeneratedTrackArtwork> generateTrackArtwork({
     required String path,
     Uint8List? artworkBytes,
@@ -48,8 +33,7 @@ mixin TrackArtworkSupport {
           meshVibrancyStrength: options.meshVibrancyStrength,
         );
 
-    // 不再先判平台能力：withReadAccess 在非 Apple 平台是 no-op。
-    final result = (artworkBytes == null && _isLocalFilePath(normalizedPath))
+    final result = artworkBytes == null
         ? await ScopedFileAccess.withReadAccess(normalizedPath, invoke)
         : await invoke(normalizedPath);
     return GeneratedTrackArtwork.fromRust(result);

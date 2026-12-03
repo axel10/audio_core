@@ -197,43 +197,20 @@ abstract class AudioEngine {
   Future<void> removeAllTags({String? path});
 }
 
-bool _isLocalFilePathForRead(String path) {
-  final trimmed = path.trim();
-  if (trimmed.isEmpty) return false;
-  if (trimmed.startsWith('http://') ||
-      trimmed.startsWith('https://') ||
-      trimmed.startsWith('ipod-library://')) {
-    return false;
-  }
-  final schemeSep = trimmed.indexOf('://');
-  if (schemeSep != -1) {
-    return trimmed.startsWith('file://');
-  }
-  return true;
-}
-
 Future<List<double>> loadWaveformFromRust({
   required String path,
   required int expectedChunks,
   int sampleStride = 0,
 }) async {
   if (expectedChunks <= 0) return const <double>[];
-  Future<List<double>> invoke(String resolvedPath) async {
+  return ScopedFileAccess.withReadAccess(path, (resolvedPath) async {
     final waveform = await rust.getAudioWaveform(
       path: resolvedPath,
       expectedChunks: BigInt.from(expectedChunks),
       sampleStride: BigInt.from(sampleStride),
     );
     return waveform.toList(growable: false);
-  }
-
-  // withReadAccess 在非 Apple 平台是 no-op，不需要先判平台再决定要不要包。
-  // 保留 _isLocalFilePathForRead：content:// / http:// 这类非本地路径传进
-  // 租约通道没有意义，插件内部也会直接透传。
-  if (_isLocalFilePathForRead(path)) {
-    return ScopedFileAccess.withReadAccess(path, invoke);
-  }
-  return invoke(path);
+  });
 }
 
 /// [AudioEngine.withFileWriteLease] 的唯一实现。

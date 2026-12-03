@@ -14,7 +14,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.annotation.OptIn
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -49,7 +48,6 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
-import io.flutter.plugin.common.PluginRegistry.RequestPermissionsResultListener
 import com.flutter_rust_bridge.audio_core.extractor.DsfExtractor
 import com.flutter_rust_bridge.audio_core.extractor.FfmpegExtractor
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -87,8 +85,7 @@ private class FlacSkippingMediaCodecAudioRenderer(
 class MyExoplayerPlugin :
     FlutterPlugin,
     MethodCallHandler,
-    ActivityAware,
-    RequestPermissionsResultListener {
+    ActivityAware {
     private interface VolumeFadeCallback {
         fun onUpdate(progress: Float)
         fun onEnd()
@@ -144,7 +141,6 @@ class MyExoplayerPlugin :
         private val playerContexts = mutableMapOf<String, PlayerContext>()
         private const val MAIN_PLAYER_ID = "main"
         private const val CROSSFADE_PLAYER_ID = "crossfade"
-        private const val REQUEST_READ_MEDIA = 4892
 
         init {
             try {
@@ -225,7 +221,6 @@ class MyExoplayerPlugin :
     private var context: Context? = null
     private var activity: Activity? = null
     private var activityBinding: ActivityPluginBinding? = null
-    private var pendingMediaLibraryPermissionResult: Result? = null
     private var crossfadeAnimator: VolumeFadeTask? = null
     private var crossfadeGeneration: Long = 0L
     private var activeCrossfadeSession: CrossfadeSession? = null
@@ -599,10 +594,6 @@ class MyExoplayerPlugin :
                     channels = channels,
                     result = result
                 )
-                return
-            }
-            "ensureAudioPermission" -> {
-                handleEnsureAudioPermission(result)
                 return
             }
             "scanAudioLibrary" -> {
@@ -1088,49 +1079,6 @@ class MyExoplayerPlugin :
 
     }
 
-    private fun handleEnsureAudioPermission(result: Result) {
-        NativeLog.d(
-            "AudioCore",
-            "handleEnsureAudioPermission start sdk=${Build.VERSION.SDK_INT} " +
-                "activityPresent=${activity != null} contextPresent=${context != null}",
-        )
-        if (hasAudioPermission()) {
-            NativeLog.d("AudioCore", "handleEnsureAudioPermission already granted")
-            result.success(true)
-            return
-        }
-
-        if (pendingMediaLibraryPermissionResult != null) {
-            result.error(
-                "PERMISSION_PENDING",
-                "An audio permission request is already in progress.",
-                null,
-            )
-            return
-        }
-
-        val safeActivity = activity ?: run {
-            result.error(
-                "NO_ACTIVITY",
-                "Android activity is not attached, cannot request audio permission.",
-                null,
-            )
-            return
-        }
-
-        pendingMediaLibraryPermissionResult = result
-        NativeLog.d(
-            "AudioCore",
-            "handleEnsureAudioPermission requesting permissions=" +
-                requiredPermissions().joinToString(","),
-        )
-        ActivityCompat.requestPermissions(
-            safeActivity,
-            requiredPermissions(),
-            REQUEST_READ_MEDIA,
-        )
-    }
-
     /**
      * MediaStore 的音轨号没有统一格式：可能是 "3"、"3/12"，也可能是 0、空或 null。
      * 目录代表封面只认正整数，统一在这里收敛，别把原始字符串丢给 Dart 侧各解一遍。
@@ -1290,21 +1238,6 @@ class MyExoplayerPlugin :
         } else {
             arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray,
-    ): Boolean {
-        if (requestCode != REQUEST_READ_MEDIA) return false
-
-        val granted = grantResults.isNotEmpty() &&
-            grantResults.all { it == PackageManager.PERMISSION_GRANTED }
-
-        pendingMediaLibraryPermissionResult?.success(granted)
-        pendingMediaLibraryPermissionResult = null
-        return true
     }
 
     private fun fadeVolumeTo(
@@ -1790,8 +1723,6 @@ class MyExoplayerPlugin :
             }
         }
         activeTransformers.clear()
-        pendingMediaLibraryPermissionResult = null
-        activityBinding?.removeRequestPermissionsResultListener(this)
         activityBinding = null
         activity = null
     }
@@ -1799,11 +1730,9 @@ class MyExoplayerPlugin :
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
         activity = binding.activity
         activityBinding = binding
-        binding.addRequestPermissionsResultListener(this)
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
-        activityBinding?.removeRequestPermissionsResultListener(this)
         activityBinding = null
         activity = null
     }
@@ -1811,11 +1740,9 @@ class MyExoplayerPlugin :
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
         activity = binding.activity
         activityBinding = binding
-        binding.addRequestPermissionsResultListener(this)
     }
 
     override fun onDetachedFromActivity() {
-        activityBinding?.removeRequestPermissionsResultListener(this)
         activityBinding = null
         activity = null
     }

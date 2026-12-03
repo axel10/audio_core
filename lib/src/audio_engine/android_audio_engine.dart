@@ -293,36 +293,17 @@ class AndroidAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     int sampleStride = 0,
   }) async {
     try {
-      final directResult = await loadWaveformFromRust(
-        path: path,
-        expectedChunks: expectedChunks,
-        sampleStride: sampleStride,
+      final result = await ScopedFileAccess.withFfmpegInput<List<double>>(
+        path,
+        (input) => loadWaveformFromRust(
+          path: input,
+          expectedChunks: expectedChunks,
+          sampleStride: sampleStride,
+        ),
       );
-      if (directResult.isNotEmpty) return directResult;
-    } catch (_) {}
-
-    if (!path.startsWith('http://') && !path.startsWith('https://')) {
-      // 1. Try zero-copy withFileDescriptor + FFmpeg pipe: protocol
-      try {
-        final pipeResult = await ScopedFileAccess.withFileDescriptor<List<double>?>(
-          path,
-          (fd) async {
-            if (fd == null || fd < 0) return null;
-            final res = await loadWaveformFromRust(
-              path: 'pipe:$fd',
-              expectedChunks: expectedChunks,
-              sampleStride: sampleStride,
-            );
-            return res.isNotEmpty ? res : null;
-          },
-          mode: 'r',
-        );
-        if (pipeResult != null) return pipeResult;
-      } catch (e) {
-        debugPrint(
-          '[AndroidAudioEngine] getWaveform via withFileDescriptor (pipe) failed: $e',
-        );
-      }
+      if (result.isNotEmpty) return result;
+    } catch (e) {
+      debugPrint('[AndroidAudioEngine] getWaveform failed: $e');
     }
 
     return const <double>[];

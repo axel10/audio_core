@@ -464,14 +464,14 @@ class AudioCoreController extends ChangeNotifier
       if (uri.contains('://')) {
         final parsed = Uri.parse(uri);
         if (parsed.scheme == 'file') {
-          return File.fromUri(parsed).exists();
+          return await ScopedFileAccess.fileExists(parsed.toFilePath());
         }
 
         // Non-file URIs are handed off to the audio engine.
         return true;
       }
 
-      return File(uri).exists();
+      return await ScopedFileAccess.fileExists(uri);
     } catch (_) {
       return false;
     }
@@ -746,7 +746,7 @@ class AudioCoreController extends ChangeNotifier
       }
     }
 
-    final resolvedTracks = resolveAudioTracks(paths);
+    final resolvedTracks = await resolveAudioTracksAsync(paths);
     if (resolvedTracks.isEmpty) return;
 
     final safeStartIndex = startIndex.clamp(0, resolvedTracks.length - 1);
@@ -851,6 +851,47 @@ class AudioCoreController extends ChangeNotifier
 
       final file = File(normalizedPath);
       if (!file.existsSync()) continue;
+
+      tracks.add(
+        AudioTrack(
+          id: normalizedPath,
+          title: _trackTitleFromPath(normalizedPath),
+          uri: normalizedPath,
+          metadata: <String, Object?>{'isLike': false, 'playCount': 0},
+        ),
+      );
+    }
+
+    return tracks;
+  }
+
+  /// Async variant of [resolveAudioTracks] that validates local file existence
+  /// via [ScopedFileAccess.fileExists] so Android SAF and Apple sandboxed paths
+  /// are not dropped as false negatives.
+  Future<List<AudioTrack>> resolveAudioTracksAsync(List<String> paths) async {
+    final tracks = <AudioTrack>[];
+    final seenKeys = <String>{};
+
+    for (final rawPath in paths) {
+      if (rawPath.contains('://')) {
+        if (!seenKeys.add(rawPath)) continue;
+        tracks.add(
+          AudioTrack(
+            id: rawPath,
+            title: _trackTitleFromPath(rawPath),
+            uri: rawPath,
+            metadata: <String, Object?>{'isLike': false, 'playCount': 0},
+          ),
+        );
+        continue;
+      }
+
+      final normalizedPath = _normalizeLocalPath(rawPath);
+      if (normalizedPath == null) continue;
+      final key = _normalizeLocalPathKey(normalizedPath);
+      if (key == null || !seenKeys.add(key)) continue;
+
+      if (!await ScopedFileAccess.fileExists(normalizedPath)) continue;
 
       tracks.add(
         AudioTrack(
@@ -1648,14 +1689,10 @@ class AudioCoreController extends ChangeNotifier
     bool clearBeforeWrite = false,
     bool managePlaybackSync = true,
   }) async {
-    // 存在性判断走插件：SAF 授权目录下的物理路径用 File.existsSync 会假阴性，
-    // 写标签会被误判成「文件不存在」直接返回 false。
-    //
-    // content:// 例外：MediaStore 这类 URI 不是 DocumentsContract 文档，插件的
-    // stat 认不出来，一律当「不存在」会把本来能写的标签拒掉；这类路径仍交给
-    // 原生在真正写入时校验。
+    // 存在性判断统一走插件：SAF 授权目录、Apple 沙盒路径与 MediaStore content://
+    // 均由 ScopedFileAccess.fileExists 处理。
     final isContentUri = path.startsWith('content://');
-    if (!isContentUri && !await ScopedFileAccess.fileExists(path)) {
+    if (!await ScopedFileAccess.fileExists(path)) {
       debugPrint(
         '[AudioCore][Metadata] updateMetadata: File does not exist: $path',
       );
