@@ -21,6 +21,8 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     @visibleForTesting Future<void> Function(String path)? loadAudioOverride,
     @visibleForTesting
     Future<void> Function(String path, int durationMs)? crossfadeAudioOverride,
+    @visibleForTesting Future<void> Function(double volume)?
+    setAudioVolumeOverride,
     @visibleForTesting Future<void> Function()? disposeAudioOverride,
     @visibleForTesting Future<String?> Function(String path)? fingerprintOverride,
     @visibleForTesting Future<void> Function()? prepareForFileWriteOverride,
@@ -28,6 +30,7 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     @visibleForTesting String? Function()? loadedAudioPathOverride,
   }) : _loadAudioOverride = loadAudioOverride,
        _crossfadeAudioOverride = crossfadeAudioOverride,
+       _setAudioVolumeOverride = setAudioVolumeOverride,
        _disposeAudioOverride = disposeAudioOverride,
        _fingerprintOverride = fingerprintOverride,
        _prepareForFileWriteOverride = prepareForFileWriteOverride,
@@ -39,6 +42,7 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
   final Future<void> Function(String path)? _loadAudioOverride;
   final Future<void> Function(String path, int durationMs)?
   _crossfadeAudioOverride;
+  final Future<void> Function(double volume)? _setAudioVolumeOverride;
   final Future<void> Function()? _disposeAudioOverride;
   final Future<String?> Function(String path)? _fingerprintOverride;
   final Future<void> Function()? _prepareForFileWriteOverride;
@@ -115,6 +119,13 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
   Future<void> _loadNativeAudio(String path) => _loadAudioOverride != null
       ? _loadAudioOverride(path)
       : rust.loadAudioFile(path: path);
+
+  /// 只在 transition 的音量交接处使用；`setVolume()` 仍走原生，
+  /// 这个注入口仅用于测试环境（flutter_rust_bridge 未初始化）。
+  Future<void> _setNativeAudioVolume(double volume) =>
+      _setAudioVolumeOverride != null
+      ? _setAudioVolumeOverride(volume)
+      : rust.setAudioVolume(volume: volume);
 
   Future<void> _crossfadeNativeAudio(String path, int durationMs) =>
       _crossfadeAudioOverride != null
@@ -264,12 +275,27 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     ];
     try {
       // 先持有目标曲目而不立刻释放旧曲目，确保旧曲目淡出期间仍有读取权限。
-      await ScopedFileAccess.syncHeldPaths(
+      // 后台播放期间系统可能回收过 extension，而原生「已 start」缓存仍为真；
+      // syncHeldPaths 报出的失败路径必须先刷新书签再重持，否则自动续播会
+      // 直接加载失败，只能等用户回前台才恢复。
+      var failed = await ScopedFileAccess.syncHeldPaths(
         desiredPaths,
         holder: ScopedAccessHolder.playback,
         generation: gen,
       );
       if (_playbackLeaseGeneration != gen) return;
+      if (failed.isNotEmpty) {
+        for (final failedPath in failed) {
+          await ScopedFileAccess.forceRefreshScope(failedPath);
+        }
+        if (_playbackLeaseGeneration != gen) return;
+        await ScopedFileAccess.syncHeldPaths(
+          desiredPaths,
+          holder: ScopedAccessHolder.playback,
+          generation: gen,
+        );
+        if (_playbackLeaseGeneration != gen) return;
+      }
       final resolvedTargetVolume = (targetVolume ?? _currentVolume)
           .clamp(0.0, 1.0)
           .toDouble();
@@ -278,8 +304,22 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
         await rust.pauseAudio(fadeDurationMs: duration.inMilliseconds);
       }
 
-      await rust.setAudioVolume(volume: resolvedTargetVolume);
-      await rust.loadAudioFile(path: path);
+      await _setNativeAudioVolume(resolvedTargetVolume);
+      try {
+        await _loadNativeAudio(path);
+      } catch (_) {
+        // 与 load / crossfade 对齐：加载失败时强制重开作用域再试一次。
+        if (_playbackLeaseGeneration != gen) rethrow;
+        final refreshed = await ScopedFileAccess.forceRefreshScope(path);
+        if (!refreshed || _playbackLeaseGeneration != gen) rethrow;
+        await ScopedFileAccess.syncHeldPaths(
+          desiredPaths,
+          holder: ScopedAccessHolder.playback,
+          generation: gen,
+        );
+        if (_playbackLeaseGeneration != gen) return;
+        await _loadNativeAudio(path);
+      }
       if (_playbackLeaseGeneration != gen) return;
       await _acquireExclusivePlaybackLease(path, generation: gen);
       if (position != null) {

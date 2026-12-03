@@ -8,6 +8,7 @@ class _PlaybackRecordingHostApi extends AppleFileAccessHostApi {
   final Map<String, Set<String>> activeByHolder = <String, Set<String>>{};
   final Map<String, int> lastGenByHolder = <String, int>{};
   final List<String> forceRefreshCalls = <String>[];
+  final Set<String> failedSyncPaths = <String>{};
   Duration? syncDelay;
 
   @override
@@ -80,7 +81,7 @@ class _PlaybackRecordingHostApi extends AppleFileAccessHostApi {
       calls.add('end:$holder:$stale');
       current.remove(stale);
     }
-    return const <String>[];
+    return paths.where(failedSyncPaths.contains).toList(growable: false);
   }
 
   @override
@@ -321,6 +322,56 @@ void main() {
       equals(<String>{'/ext/album/revoked.flac'}),
     );
 
+    await engine.dispose();
+  });
+
+  test('transition 的 sync 失败路径先刷新作用域再重持（默认 sequential 切歌）', () async {
+    const track = '/ext/album/transition_sync.flac';
+    hostApi.failedSyncPaths.add(track);
+    var syncsBeforeLoad = 0;
+    final engine = RustAudioEngine(
+      loadAudioOverride: (_) async {
+        syncsBeforeLoad = hostApi.calls
+            .where((call) => call.startsWith('sync:${ScopedAccessHolder.playback.id}:'))
+            .length;
+      },
+      crossfadeAudioOverride: (_, _) async {},
+      setAudioVolumeOverride: (_) async {},
+      disposeAudioOverride: () async {},
+    );
+
+    await engine.transition(track, Duration.zero, autoPlay: false);
+
+    expect(hostApi.forceRefreshCalls, [track]);
+    expect(
+      syncsBeforeLoad,
+      2,
+      reason: '必须先刷新并重持，再加载音频；不能带着 failed 状态继续',
+    );
+    await engine.dispose();
+  });
+
+  test('transition 首次加载失败时刷新作用域并重试（自动续播自愈）', () async {
+    const track = '/ext/album/transition_load.flac';
+    var attempts = 0;
+    final engine = RustAudioEngine(
+      loadAudioOverride: (_) async {
+        attempts++;
+        if (attempts == 1) throw StateError('Permission denied');
+      },
+      crossfadeAudioOverride: (_, _) async {},
+      setAudioVolumeOverride: (_) async {},
+      disposeAudioOverride: () async {},
+    );
+
+    await engine.transition(track, Duration.zero, autoPlay: false);
+
+    expect(attempts, 2);
+    expect(hostApi.forceRefreshCalls, [track]);
+    expect(
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.playback),
+      equals(<String>{track}),
+    );
     await engine.dispose();
   });
 }
