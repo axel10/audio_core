@@ -76,7 +76,6 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
   }
 
   Future<void> _acquireExclusivePlaybackLease(String path) async {
-    if (!_isApple) return;
     if (_isLocalFilePath(path)) {
       await ScopedFileAccess.holdExclusive(
         path,

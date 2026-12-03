@@ -364,11 +364,9 @@ class AudioConverter {
   );
 
   static bool isAppPrivateAndroidDirectory(String outputDirectory) {
-    return outputDirectory.contains('app.vynody.player') ||
-        outputDirectory.contains('com.example') ||
-        outputDirectory.contains('/data/user/') ||
-        outputDirectory.contains('/data/data/') ||
-        outputDirectory.contains('/Android/data/');
+    return ScopedFileAccess.isAppPrivatePath(outputDirectory) ||
+        outputDirectory.contains('app.vynody.player') ||
+        outputDirectory.contains('com.example');
   }
 
   static bool _shouldCommitToAndroidScopedDirectory(String outputDirectory) {
@@ -884,39 +882,32 @@ class AudioConverter {
       return results;
     }
 
-    if (_isApplePlatform) {
-      final scopedOutputDirectory = outputDirectory.trim();
-      Future<List<ConvertResult>> runUnderInputScope() =>
-          ScopedFileAccess.withReadAccessMany(inputPaths, (_) async {
-            final requests = buildRequests();
-            final results = await convertFiles(
-              requests,
-              onProgress: onProgress,
-            );
-            // 元数据复制仍在输入读租约与输出目录租约有效期内执行，避免释放后写标签触发 EPERM。
-            await copyAllMetadata(requests, results);
-            return results;
-          });
+    final scopedOutputDirectory = outputDirectory.trim();
+    Future<List<ConvertResult>> runUnderInputScope() =>
+        ScopedFileAccess.withReadAccessMany(inputPaths, (_) async {
+          final requests = buildRequests();
+          final results = await convertFiles(
+            requests,
+            onProgress: onProgress,
+          );
+          // 元数据复制仍在输入读租约与输出目录租约有效期内执行，避免释放后写标签触发 EPERM。
+          await copyAllMetadata(requests, results);
+          return results;
+        });
 
-      if (scopedOutputDirectory.isEmpty) {
-        return runUnderInputScope();
-      }
-
-      final outputLease = await ScopedFileAccess.hold(
-        scopedOutputDirectory,
-        holder: ScopedAccessHolder.converter,
-      );
-      try {
-        return await runUnderInputScope();
-      } finally {
-        await outputLease.release();
-      }
+    if (scopedOutputDirectory.isEmpty) {
+      return runUnderInputScope();
     }
 
-    final requests = buildRequests();
-    final results = await convertFiles(requests, onProgress: onProgress);
-    await copyAllMetadata(requests, results);
-    return results;
+    final outputLease = await ScopedFileAccess.hold(
+      scopedOutputDirectory,
+      holder: ScopedAccessHolder.converter,
+    );
+    try {
+      return await runUnderInputScope();
+    } finally {
+      await outputLease.release();
+    }
   }
 
   Future<ConvertResult> _finalizeAndroidTempResult({

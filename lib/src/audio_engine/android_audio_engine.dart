@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:ffi' as ffi;
-import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:scoped_file_access/scoped_file_access.dart';
@@ -14,8 +12,6 @@ import '../audio_details.dart';
 import 'audio_engine_interface.dart';
 import 'flutter_taglib_metadata_bridge.dart';
 import 'track_artwork_support.dart';
-
-typedef _CloseDart = int Function(int fd);
 
 class AndroidAudioEngine with TrackArtworkSupport implements AudioEngine {
   static const MethodChannel _channel = MethodChannel('my_exoplayer');
@@ -276,9 +272,6 @@ class AndroidAudioEngine with TrackArtworkSupport implements AudioEngine {
     throw UnsupportedError('PCM extraction is not available on Android.');
   }
 
-  static final _CloseDart _closeNativeFd = ffi.DynamicLibrary.process()
-      .lookupFunction<ffi.Int32 Function(ffi.Int32), _CloseDart>('close');
-
   @override
   Future<List<double>> getWaveform({
     required String path,
@@ -294,34 +287,26 @@ class AndroidAudioEngine with TrackArtworkSupport implements AudioEngine {
       if (directResult.isNotEmpty) return directResult;
     } catch (_) {}
 
-    if (Platform.isAndroid &&
-        !path.startsWith('http://') &&
-        !path.startsWith('https://')) {
-      // 1. Try zero-copy openFileDescriptor with FFmpeg pipe: protocol
+    if (!path.startsWith('http://') && !path.startsWith('https://')) {
+      // 1. Try zero-copy withFileDescriptor + FFmpeg pipe: protocol
       try {
-        final int? fd = await ScopedFileAccess.openFileDescriptor(
+        final pipeResult = await ScopedFileAccess.withFileDescriptor<List<double>?>(
           path,
-          mode: 'r',
-        );
-        if (fd != null && fd >= 0) {
-          try {
-            final pipeResult = await loadWaveformFromRust(
+          (fd) async {
+            if (fd == null || fd < 0) return null;
+            final res = await loadWaveformFromRust(
               path: 'pipe:$fd',
               expectedChunks: expectedChunks,
               sampleStride: sampleStride,
             );
-            if (pipeResult.isNotEmpty) return pipeResult;
-          } finally {
-            try {
-              _closeNativeFd(fd);
-            } catch (e) {
-              debugPrint('[AndroidAudioEngine] Failed to close fd $fd: $e');
-            }
-          }
-        }
+            return res.isNotEmpty ? res : null;
+          },
+          mode: 'r',
+        );
+        if (pipeResult != null) return pipeResult;
       } catch (e) {
         debugPrint(
-          '[AndroidAudioEngine] getWaveform via openFileDescriptor (pipe) failed: $e',
+          '[AndroidAudioEngine] getWaveform via withFileDescriptor (pipe) failed: $e',
         );
       }
     }

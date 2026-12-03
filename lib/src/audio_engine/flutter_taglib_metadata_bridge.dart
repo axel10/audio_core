@@ -250,15 +250,13 @@ Future<List<bool>> updateTrackMetadataBatchWithFlutterTaglib({
   if (requests.isEmpty) return const <bool>[];
 
   Map<String, String?>? batchPermissions;
-  if (Platform.isAndroid &&
-      taglib.TagLibFile.isSupported &&
-      requests.length > 1) {
+  if (taglib.TagLibFile.isSupported && requests.length > 1) {
     final candidatePaths = <String>{
       for (final request in requests)
         ..._metadataPathCandidates(request.path, request.fallbackMediaUri),
     }.toList(growable: false);
     if (candidatePaths.isNotEmpty) {
-      batchPermissions = await taglib.TagLibFile.requestWritePermissions(
+      batchPermissions = await ScopedFileAccess.prepareWriteAccess(
         candidatePaths,
       );
     }
