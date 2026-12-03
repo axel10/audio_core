@@ -55,7 +55,9 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
   final List<ScopedAccessLease> _preparedWriteLeases =
       <ScopedAccessLease>[];
   double _currentVolume = 1.0;
-  int _playbackLeaseGeneration = 0;
+  final ScopedAccessClient _playbackLeaseClient = ScopedAccessClient(
+    holder: ScopedAccessHolder.playback,
+  );
   String? _currentPlaybackPath;
 
   void _cancelCrossfadeCleanup() {
@@ -63,14 +65,23 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     _crossfadeCleanupTimer = null;
   }
 
-  Future<ScopedAccessLease> _acquireExclusivePlaybackLease(
-    String path, {
-    required int generation,
-  }) => ScopedFileAccess.holdExclusive(
-    path,
-    holder: ScopedAccessHolder.playback,
-    generation: generation,
-  );
+  Future<void> _retryAfterScopeRefresh({
+    required ScopedLeaseEpoch epoch,
+    required String path,
+    required Future<void> Function() reacquire,
+    required Future<void> Function() action,
+  }) async {
+    try {
+      await action();
+    } catch (_) {
+      if (!epoch.isCurrent) rethrow;
+      final refreshed = await _playbackLeaseClient.forceRefreshScope(path);
+      if (!refreshed || !epoch.isCurrent) rethrow;
+      await reacquire();
+      if (!epoch.isCurrent) return;
+      await action();
+    }
+  }
 
   @override
   Stream<AudioStatus> get statusStream => _statusController.stream;
@@ -135,7 +146,6 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
   @override
   Future<void> dispose() async {
     _cancelCrossfadeCleanup();
-    final gen = ++_playbackLeaseGeneration;
     _currentPlaybackPath = null;
     await _subscription?.cancel();
     await _statusController.close();
@@ -146,48 +156,39 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
       final lease = _preparedWriteLeases.removeLast();
       await lease.release();
     }
-    await ScopedFileAccess.releaseHolder(
-      ScopedAccessHolder.playback,
-      generation: gen,
-    );
+    await _playbackLeaseClient.releaseAll();
   }
 
   @override
   Future<void> stop() async {
     _cancelCrossfadeCleanup();
-    final gen = ++_playbackLeaseGeneration;
     _currentPlaybackPath = null;
     await _disposeNativeAudio();
-    await ScopedFileAccess.releaseHolder(
-      ScopedAccessHolder.playback,
-      generation: gen,
-    );
+    await _playbackLeaseClient.releaseAll();
   }
 
   @override
   Future<void> load(String path) async {
     _cancelCrossfadeCleanup();
-    final gen = ++_playbackLeaseGeneration;
+    final epoch = _playbackLeaseClient.beginEpoch();
     _currentPlaybackPath = path;
     try {
-      var lease = await _acquireExclusivePlaybackLease(path, generation: gen);
-      if (_playbackLeaseGeneration != gen) return;
-      if (!lease.granted) {
-        await ScopedFileAccess.forceRefreshScope(path);
-        if (_playbackLeaseGeneration != gen) return;
-        await _acquireExclusivePlaybackLease(path, generation: gen);
-        if (_playbackLeaseGeneration != gen) return;
-      }
-      try {
-        await _loadNativeAudio(path);
-      } catch (_) {
-        if (_playbackLeaseGeneration != gen) rethrow;
-        final refreshed = await ScopedFileAccess.forceRefreshScope(path);
-        if (!refreshed || _playbackLeaseGeneration != gen) rethrow;
-        await _acquireExclusivePlaybackLease(path, generation: gen);
-        if (_playbackLeaseGeneration != gen) return;
-        await _loadNativeAudio(path);
-      }
+      await _playbackLeaseClient.holdExclusive(
+        path,
+        epoch: epoch,
+        refreshOnFailure: false,
+      );
+      if (!epoch.isCurrent) return;
+      await _retryAfterScopeRefresh(
+        epoch: epoch,
+        path: path,
+        reacquire: () => _playbackLeaseClient.holdExclusive(
+          path,
+          epoch: epoch,
+          refreshOnFailure: false,
+        ),
+        action: () => _loadNativeAudio(path),
+      );
     } catch (e, st) {
       debugPrint('[RustAudioEngine] loadAudioFile failed for "$path": $e\n$st');
       rethrow;
@@ -202,52 +203,32 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
   }) async {
     _cancelCrossfadeCleanup();
     final prevPath = _currentPlaybackPath;
-    final gen = ++_playbackLeaseGeneration;
+    final epoch = _playbackLeaseClient.beginEpoch();
     _currentPlaybackPath = path;
     final desiredPaths = <String>[
       if (prevPath != null && prevPath.isNotEmpty) prevPath,
       path,
     ];
     try {
-      final failed = await ScopedFileAccess.syncHeldPaths(
-        desiredPaths,
-        holder: ScopedAccessHolder.playback,
-        generation: gen,
+      await _playbackLeaseClient.sync(desiredPaths, epoch: epoch);
+      if (!epoch.isCurrent) return;
+      await _retryAfterScopeRefresh(
+        epoch: epoch,
+        path: path,
+        reacquire: () => _playbackLeaseClient.sync(
+          desiredPaths,
+          epoch: epoch,
+          refreshOnFailure: false,
+        ),
+        action: () => _crossfadeNativeAudio(path, duration.inMilliseconds),
       );
-      if (_playbackLeaseGeneration != gen) return;
-      if (failed.isNotEmpty) {
-        for (final failedPath in failed) {
-          await ScopedFileAccess.forceRefreshScope(failedPath);
-        }
-        if (_playbackLeaseGeneration != gen) return;
-        await ScopedFileAccess.syncHeldPaths(
-          desiredPaths,
-          holder: ScopedAccessHolder.playback,
-          generation: gen,
-        );
-        if (_playbackLeaseGeneration != gen) return;
-      }
-      try {
-        await _crossfadeNativeAudio(path, duration.inMilliseconds);
-      } catch (_) {
-        if (_playbackLeaseGeneration != gen) rethrow;
-        final refreshed = await ScopedFileAccess.forceRefreshScope(path);
-        if (!refreshed || _playbackLeaseGeneration != gen) rethrow;
-        await ScopedFileAccess.syncHeldPaths(
-          desiredPaths,
-          holder: ScopedAccessHolder.playback,
-          generation: gen,
-        );
-        if (_playbackLeaseGeneration != gen) return;
-        await _crossfadeNativeAudio(path, duration.inMilliseconds);
-      }
-      if (_playbackLeaseGeneration != gen) return;
-      // 淡出结束后才把独占权收回到新曲目上。通过代际号确保切歌后的旧定时器不会误释新曲目。
+      if (!epoch.isCurrent) return;
+      // 淡出结束后才把独占权收回到新曲目上。通过 epoch 确保切歌后的旧定时器不会误释新曲目。
       final cleanupDelay = duration + const Duration(milliseconds: 150);
       _crossfadeCleanupTimer = Timer(cleanupDelay, () {
         _crossfadeCleanupTimer = null;
-        if (_playbackLeaseGeneration != gen) return;
-        unawaited(_acquireExclusivePlaybackLease(path, generation: gen));
+        if (!epoch.isCurrent) return;
+        unawaited(_playbackLeaseClient.holdExclusive(path, epoch: epoch));
       });
     } catch (e, st) {
       debugPrint(
@@ -267,7 +248,7 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
   }) async {
     _cancelCrossfadeCleanup();
     final prevPath = _currentPlaybackPath;
-    final gen = ++_playbackLeaseGeneration;
+    final epoch = _playbackLeaseClient.beginEpoch();
     _currentPlaybackPath = path;
     final desiredPaths = <String>[
       if (prevPath != null && prevPath.isNotEmpty) prevPath,
@@ -275,53 +256,37 @@ class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     ];
     try {
       // 先持有目标曲目而不立刻释放旧曲目，确保旧曲目淡出期间仍有读取权限。
-      // 后台播放期间系统可能回收过 extension，而原生「已 start」缓存仍为真；
-      // syncHeldPaths 报出的失败路径必须先刷新书签再重持，否则自动续播会
-      // 直接加载失败，只能等用户回前台才恢复。
-      var failed = await ScopedFileAccess.syncHeldPaths(
-        desiredPaths,
-        holder: ScopedAccessHolder.playback,
-        generation: gen,
-      );
-      if (_playbackLeaseGeneration != gen) return;
-      if (failed.isNotEmpty) {
-        for (final failedPath in failed) {
-          await ScopedFileAccess.forceRefreshScope(failedPath);
-        }
-        if (_playbackLeaseGeneration != gen) return;
-        await ScopedFileAccess.syncHeldPaths(
-          desiredPaths,
-          holder: ScopedAccessHolder.playback,
-          generation: gen,
-        );
-        if (_playbackLeaseGeneration != gen) return;
-      }
+      // sync 内部会在失败时先刷新书签再重持，避免后台失权导致自动续播失败。
+      await _playbackLeaseClient.sync(desiredPaths, epoch: epoch);
+      if (!epoch.isCurrent) return;
       final resolvedTargetVolume = (targetVolume ?? _currentVolume)
           .clamp(0.0, 1.0)
           .toDouble();
 
       if (duration > Duration.zero) {
         await rust.pauseAudio(fadeDurationMs: duration.inMilliseconds);
+        if (!epoch.isCurrent) return;
       }
 
       await _setNativeAudioVolume(resolvedTargetVolume);
-      try {
-        await _loadNativeAudio(path);
-      } catch (_) {
-        // 与 load / crossfade 对齐：加载失败时强制重开作用域再试一次。
-        if (_playbackLeaseGeneration != gen) rethrow;
-        final refreshed = await ScopedFileAccess.forceRefreshScope(path);
-        if (!refreshed || _playbackLeaseGeneration != gen) rethrow;
-        await ScopedFileAccess.syncHeldPaths(
+      if (!epoch.isCurrent) return;
+      await _retryAfterScopeRefresh(
+        epoch: epoch,
+        path: path,
+        reacquire: () => _playbackLeaseClient.sync(
           desiredPaths,
-          holder: ScopedAccessHolder.playback,
-          generation: gen,
-        );
-        if (_playbackLeaseGeneration != gen) return;
-        await _loadNativeAudio(path);
-      }
-      if (_playbackLeaseGeneration != gen) return;
-      await _acquireExclusivePlaybackLease(path, generation: gen);
+          epoch: epoch,
+          refreshOnFailure: false,
+        ),
+        action: () => _loadNativeAudio(path),
+      );
+      if (!epoch.isCurrent) return;
+      await _playbackLeaseClient.holdExclusive(
+        path,
+        epoch: epoch,
+        refreshOnFailure: false,
+      );
+      if (!epoch.isCurrent) return;
       if (position != null) {
         await rust.seekAudioMs(positionMs: position.inMilliseconds);
       }
