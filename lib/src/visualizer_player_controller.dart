@@ -1655,7 +1655,7 @@ class AudioCoreController extends ChangeNotifier
     // stat 认不出来，一律当「不存在」会把本来能写的标签拒掉；这类路径仍交给
     // 原生在真正写入时校验。
     final isContentUri = path.startsWith('content://');
-    if (!isContentUri && !await ScopedFileAccess.exists(path)) {
+    if (!isContentUri && !await ScopedFileAccess.fileExists(path)) {
       debugPrint(
         '[AudioCore][Metadata] updateMetadata: File does not exist: $path',
       );

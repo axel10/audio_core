@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_taglib/flutter_taglib.dart' as taglib;
 import 'package:scoped_file_access/scoped_file_access.dart';
+import 'package:scoped_file_access/testing.dart';
 
 import 'package:audio_core/src/audio_engine/flutter_taglib_metadata_bridge.dart';
 

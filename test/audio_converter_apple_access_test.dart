@@ -1,6 +1,7 @@
 import 'package:audio_core/audio_core.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:scoped_file_access/scoped_file_access.dart';
+import 'package:scoped_file_access/testing.dart';
 
 class _OrderRecordingHostApi extends AppleFileAccessHostApi {
   final List<String> events = <String>[];

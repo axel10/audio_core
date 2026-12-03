@@ -899,12 +899,12 @@ class AudioConverter {
     final baseName = p.basenameWithoutExtension(inputPath);
     final ext = outputFormat.value;
     final preferredPath = p.join(normalizedDir, '$baseName.$ext');
-    if (overwrite || !await ScopedFileAccess.exists(preferredPath)) {
+    if (overwrite || !await ScopedFileAccess.fileExists(preferredPath)) {
       return preferredPath;
     }
     for (var index = 1; index < 1000; index++) {
       final candidate = p.join(normalizedDir, '$baseName ($index).$ext');
-      if (!await ScopedFileAccess.exists(candidate)) {
+      if (!await ScopedFileAccess.fileExists(candidate)) {
         return candidate;
       }
     }
