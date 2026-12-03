@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:typed_data';
-import '../apple_file_access.dart';
+import 'package:scoped_file_access/scoped_file_access.dart';
 import '../fft_processor.dart';
 import '../track_artwork.dart';
 import '../rust/api/simple/equalizer.dart';
@@ -204,17 +204,17 @@ Future<List<double>> loadWaveformFromRust({
   int sampleStride = 0,
 }) async {
   if (expectedChunks <= 0) return const <double>[];
-  Future<List<double>> invoke() async {
+  Future<List<double>> invoke(String resolvedPath) async {
     final waveform = await rust.getAudioWaveform(
-      path: path,
+      path: resolvedPath,
       expectedChunks: BigInt.from(expectedChunks),
       sampleStride: BigInt.from(sampleStride),
     );
     return waveform.toList(growable: false);
   }
 
-  if (AppleFileAccess.isSupported && _isLocalFilePathForRead(path)) {
-    return AppleFileAccess.withRead(path, invoke);
+  if (ScopedFileAccess.usesScopedLeases && _isLocalFilePathForRead(path)) {
+    return ScopedFileAccess.withReadAccess(path, invoke);
   }
-  return invoke();
+  return invoke(path);
 }

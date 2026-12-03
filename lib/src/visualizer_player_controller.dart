@@ -17,8 +17,8 @@ import 'rust/frb_generated.dart';
 import 'fft_processor.dart';
 import 'player_state_snapshot.dart';
 import 'rust/api/simple/reverb.dart';
+import 'package:scoped_file_access/scoped_file_access.dart';
 import 'equalizer_controller.dart';
-import 'apple_file_access.dart';
 import 'audio_engine/audio_engine_interface.dart';
 import 'audio_engine/android_audio_engine.dart';
 import 'audio_engine/rust_audio_engine.dart';
@@ -742,7 +742,7 @@ class AudioCoreController extends ChangeNotifier
 
     if (Platform.isMacOS) {
       for (final path in paths) {
-        await AppleFileAccess.registerPersistent(path);
+        await ScopedFileAccess.registerPersistentGrant(path);
       }
     }
 

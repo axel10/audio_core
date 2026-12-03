@@ -1,13 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
-
-import 'package:flutter/foundation.dart';
-import 'apple_file_access.dart';
-import 'apple_file_access_holder.dart';
+import 'package:scoped_file_access/scoped_file_access.dart';
 import 'visualizer_player_controller.dart';
 import 'rust/api/simple.dart' as rust_api;
 
@@ -76,27 +73,6 @@ BitRateMode bitRateModeFromValue(String value) {
   );
 }
 
-class AndroidOutputDirectory {
-  const AndroidOutputDirectory({
-    required this.displayPath,
-    required this.treeUri,
-  });
-
-  final String displayPath;
-  final String treeUri;
-
-  Map<String, Object?> toMap() {
-    return <String, Object?>{'displayPath': displayPath, 'treeUri': treeUri};
-  }
-
-  factory AndroidOutputDirectory.fromMap(Map<Object?, Object?> map) {
-    return AndroidOutputDirectory(
-      displayPath: map['displayPath'] as String? ?? '',
-      treeUri: map['treeUri'] as String? ?? '',
-    );
-  }
-}
-
 class ConvertRequest {
   const ConvertRequest({
     required this.inputPath,
@@ -142,17 +118,14 @@ class ConvertRequest {
     bool overwrite = false,
   }) {
     final baseName = p.basenameWithoutExtension(inputPath);
-    final isAppPrivateDirectory = Platform.isAndroid &&
-        (outputDirectory.contains('app.vynody.player') ||
-         outputDirectory.contains('com.example') ||
-         outputDirectory.contains('/data/user/') ||
-         outputDirectory.contains('/data/data/') ||
-         outputDirectory.contains('/Android/data/'));
+    final isAppPrivateDirectory =
+        Platform.isAndroid &&
+        AudioConverter.isAppPrivateAndroidDirectory(outputDirectory);
     final outputPath = (Platform.isAndroid && !isAppPrivateDirectory)
         ? p.join(
             Directory.systemTemp.path,
             'audio_converter',
-            '$baseName.${outputFormat.value}',
+            '${baseName}_${DateTime.now().microsecondsSinceEpoch}.${outputFormat.value}',
           )
         : _generateUniqueOutputPath(
             inputPath: inputPath,
@@ -383,15 +356,27 @@ class AudioConverter {
   final Future<void> Function(String sourcePath, String targetPath)?
   _copyMetadataOverride;
 
-  static const MethodChannel _androidSafChannel = MethodChannel(
-    'com.example.audio_converter/saf',
-  );
   static const MethodChannel _appleConverterChannel = MethodChannel(
     'audio_core.audio_converter',
   );
   static const MethodChannel _androidConverterChannel = MethodChannel(
     'my_exoplayer',
   );
+
+  static bool isAppPrivateAndroidDirectory(String outputDirectory) {
+    return outputDirectory.contains('app.vynody.player') ||
+        outputDirectory.contains('com.example') ||
+        outputDirectory.contains('/data/user/') ||
+        outputDirectory.contains('/data/data/') ||
+        outputDirectory.contains('/Android/data/');
+  }
+
+  static bool _shouldCommitToAndroidScopedDirectory(String outputDirectory) {
+    final trimmed = outputDirectory.trim();
+    return Platform.isAndroid &&
+        trimmed.isNotEmpty &&
+        !isAppPrivateAndroidDirectory(trimmed);
+  }
 
   bool get _isApplePlatform =>
       _isAppleOverride ?? (Platform.isIOS || Platform.isMacOS);
@@ -653,7 +638,7 @@ class AudioConverter {
       } finally {
         try {
           if (wavPath != null) {
-            final file = File(wavPath!);
+            final file = File(wavPath);
             if (await file.exists()) {
               await file.delete();
             }
@@ -731,7 +716,6 @@ class AudioConverter {
     bool allowFallbackToFfmpeg = true,
     Map<String, String>? extraOptions,
     List<String>? customArgs,
-    AndroidOutputDirectory? androidOutputDirectory,
     bool useSystemEncoder = false,
     AudioConverterProgressCallback? onProgress,
     bool overwrite = false,
@@ -752,27 +736,41 @@ class AudioConverter {
       overwrite: overwrite,
     );
 
+    if (_shouldCommitToAndroidScopedDirectory(outputDirectory)) {
+      final request = buildRequest();
+      await Directory(p.dirname(request.outputPath)).create(recursive: true);
+      final result = await convertFile(request, onProgress: onProgress);
+      return _finalizeAndroidTempResult(
+        result: result,
+        inputPath: inputPath,
+        outputDirectory: outputDirectory,
+        outputFormat: outputFormat,
+        overwrite: overwrite,
+        copyMetadata: false,
+      );
+    }
+
     if (!_isApplePlatform) {
       return convertFile(buildRequest(), onProgress: onProgress);
     }
 
     final scopedOutputDirectory = outputDirectory.trim();
     if (scopedOutputDirectory.isEmpty) {
-      return AppleFileAccess.withRead(
+      return ScopedFileAccess.withReadAccess(
         inputPath,
-        () => convertFile(buildRequest(), onProgress: onProgress),
+        (_) => convertFile(buildRequest(), onProgress: onProgress),
       );
     }
 
     // 先持有输出目录安全作用域，再构造输出路径（避免重名 existsSync 探测在无权限时误判）。
-    final outputLease = await AppleFileAccess.hold(
-      path: scopedOutputDirectory,
-      holder: AppleFileAccessHolder.converter,
+    final outputLease = await ScopedFileAccess.hold(
+      scopedOutputDirectory,
+      holder: ScopedAccessHolder.converter,
     );
     try {
-      return await AppleFileAccess.withRead(
+      return await ScopedFileAccess.withReadAccess(
         inputPath,
-        () => convertFile(buildRequest(), onProgress: onProgress),
+        (_) => convertFile(buildRequest(), onProgress: onProgress),
       );
     } finally {
       await outputLease.release();
@@ -791,10 +789,10 @@ class AudioConverter {
     bool allowFallbackToFfmpeg = true,
     Map<String, String>? extraOptions,
     List<String>? customArgs,
-    AndroidOutputDirectory? androidOutputDirectory,
     bool useSystemEncoder = false,
     AudioConverterProgressCallback? onProgress,
     bool copyMetadata = true,
+    List<String>? metadataSourcePaths,
     AudioCoreController? audioCoreController,
     bool overwrite = false,
   }) async {
@@ -816,6 +814,17 @@ class AudioConverter {
       );
     }).toList();
 
+    String? sourceForIndex(int index) {
+      if (metadataSourcePaths != null && metadataSourcePaths.length > index) {
+        final candidate = metadataSourcePaths[index].trim();
+        if (candidate.isNotEmpty) return candidate;
+      }
+      if (inputPaths.length > index) {
+        return inputPaths[index];
+      }
+      return null;
+    }
+
     Future<void> copyAllMetadata(
       List<ConvertRequest> requests,
       List<ConvertResult> results,
@@ -823,9 +832,7 @@ class AudioConverter {
       if (!copyMetadata) return;
       for (var index = 0; index < results.length; index++) {
         final result = results[index];
-        final metadataPath = (inputPaths.length > index)
-            ? inputPaths[index]
-            : null;
+        final metadataPath = sourceForIndex(index);
 
         if (result.success && metadataPath != null) {
           final targetPath = result.outputPath ?? requests[index].outputPath;
@@ -838,14 +845,14 @@ class AudioConverter {
       }
     }
 
-    if (Platform.isAndroid && androidOutputDirectory != null) {
+    if (_shouldCommitToAndroidScopedDirectory(outputDirectory)) {
       final requests = buildRequests();
       final results = <ConvertResult>[];
       for (var index = 0; index < requests.length; index++) {
         final request = requests[index];
-        final result = await convertAndSaveToAndroidDirectory(
+        await Directory(p.dirname(request.outputPath)).create(recursive: true);
+        final rawResult = await convertFile(
           request,
-          androidOutputDirectory,
           onProgress: onProgress == null
               ? null
               : (progress) {
@@ -861,24 +868,26 @@ class AudioConverter {
                     ),
                   );
                 },
+        );
+        final committed = await _finalizeAndroidTempResult(
+          result: rawResult,
+          inputPath: inputPaths[index],
+          outputDirectory: outputDirectory,
+          outputFormat: outputFormat,
           overwrite: overwrite,
+          copyMetadata: copyMetadata,
+          metadataSourcePath: sourceForIndex(index),
+          controller: audioCoreController,
         );
-        results.add(
-          result.conversionResult.copyWith(
-            success: result.success,
-            outputPath: result.outputPath ?? result.conversionResult.outputPath,
-            errorMessage: result.errorMessage,
-          ),
-        );
+        results.add(committed);
       }
-      await copyAllMetadata(requests, results);
       return results;
     }
 
     if (_isApplePlatform) {
       final scopedOutputDirectory = outputDirectory.trim();
       Future<List<ConvertResult>> runUnderInputScope() =>
-          AppleFileAccess.withReadMany(inputPaths, () async {
+          ScopedFileAccess.withReadAccessMany(inputPaths, (_) async {
             final requests = buildRequests();
             final results = await convertFiles(
               requests,
@@ -893,9 +902,9 @@ class AudioConverter {
         return runUnderInputScope();
       }
 
-      final outputLease = await AppleFileAccess.hold(
-        path: scopedOutputDirectory,
-        holder: AppleFileAccessHolder.converter,
+      final outputLease = await ScopedFileAccess.hold(
+        scopedOutputDirectory,
+        holder: ScopedAccessHolder.converter,
       );
       try {
         return await runUnderInputScope();
@@ -908,6 +917,71 @@ class AudioConverter {
     final results = await convertFiles(requests, onProgress: onProgress);
     await copyAllMetadata(requests, results);
     return results;
+  }
+
+  Future<ConvertResult> _finalizeAndroidTempResult({
+    required ConvertResult result,
+    required String inputPath,
+    required String outputDirectory,
+    required AudioFormat outputFormat,
+    required bool overwrite,
+    required bool copyMetadata,
+    String? metadataSourcePath,
+    AudioCoreController? controller,
+  }) async {
+    if (!result.success || result.outputPath == null) {
+      return result;
+    }
+    final tempPath = result.outputPath!;
+    if (copyMetadata) {
+      await _copyMetadataInternal(
+        sourcePath: metadataSourcePath ?? inputPath,
+        targetPath: tempPath,
+        controller: controller,
+      );
+    }
+    final targetPath = await _resolveUniqueScopedOutputPath(
+      inputPath: inputPath,
+      outputDirectory: outputDirectory,
+      outputFormat: outputFormat,
+      overwrite: overwrite,
+    );
+    try {
+      await ScopedFileAccess.commitTempFile(
+        tempPath,
+        targetPath,
+        overwrite: overwrite,
+      );
+      return result.copyWith(outputPath: targetPath);
+    } catch (error) {
+      return result.copyWith(
+        success: false,
+        errorCode: 'android_saf_save_failed',
+        errorMessage: 'Android export failed: $error',
+      );
+    }
+  }
+
+  Future<String> _resolveUniqueScopedOutputPath({
+    required String inputPath,
+    required String outputDirectory,
+    required AudioFormat outputFormat,
+    required bool overwrite,
+  }) async {
+    final normalizedDir = outputDirectory.trim();
+    final baseName = p.basenameWithoutExtension(inputPath);
+    final ext = outputFormat.value;
+    final preferredPath = p.join(normalizedDir, '$baseName.$ext');
+    if (overwrite || !await ScopedFileAccess.exists(preferredPath)) {
+      return preferredPath;
+    }
+    for (var index = 1; index < 1000; index++) {
+      final candidate = p.join(normalizedDir, '$baseName ($index).$ext');
+      if (!await ScopedFileAccess.exists(candidate)) {
+        return candidate;
+      }
+    }
+    return preferredPath;
   }
 
   Future<void> _copyMetadataInternal({
@@ -923,14 +997,16 @@ class AudioConverter {
       return;
     }
     try {
-      final activeController = controller ?? AudioCoreController();
-      if (!activeController.isInitialized) {
-        await activeController.initialize();
-      }
-      await activeController.copyMetadataPairs(
-        [AudioTrack(id: sourcePath, uri: sourcePath)],
-        [AudioTrack(id: targetPath, uri: targetPath)],
-      );
+      await ScopedFileAccess.withReadAccess(sourcePath, (readableSource) async {
+        final activeController = controller ?? AudioCoreController();
+        if (!activeController.isInitialized) {
+          await activeController.initialize();
+        }
+        await activeController.copyMetadataPairs(
+          [AudioTrack(id: sourcePath, uri: readableSource)],
+          [AudioTrack(id: targetPath, uri: targetPath)],
+        );
+      });
     } catch (e) {
       debugPrint(
         '[AudioConverter] Failed to copy metadata from $sourcePath to $targetPath: $e',
@@ -985,20 +1061,11 @@ class AudioConverter {
           'opus',
           'wav',
         ];
-    if (Platform.isIOS) {
-      final picked = await AppleFileAccess.pickAndAuthorizeFiles(
-        extensions: extensions,
-        allowMultiple: false,
-      );
-      return (picked == null || picked.isEmpty) ? null : picked.first;
-    }
-    final result = await FilePicker.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: extensions,
+    final picked = await ScopedFileAccess.pickFiles(
+      extensions: extensions,
       allowMultiple: false,
-      withData: false,
     );
-    return result?.files.single.path;
+    return (picked == null || picked.isEmpty) ? null : picked.first;
   }
 
   Future<List<String>?> pickInputFiles({
@@ -1020,118 +1087,15 @@ class AudioConverter {
           'opus',
           'wav',
         ];
-    if (Platform.isIOS) {
-      return AppleFileAccess.pickAndAuthorizeFiles(
-        extensions: extensions,
-        allowMultiple: true,
-      );
-    }
-    final result = await FilePicker.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: extensions,
+    return ScopedFileAccess.pickFiles(
+      extensions: extensions,
       allowMultiple: true,
-      withData: false,
     );
-    return result?.files.map((file) => file.path).whereType<String>().toList();
   }
 
   Future<String?> pickOutputDirectory() async {
-    if (Platform.isIOS) {
-      final pick = await AppleFileAccess.pickAndAuthorizeDirectory();
-      return pick.path;
-    }
-    return FilePicker.getDirectoryPath();
-  }
-
-  Future<AndroidOutputDirectory?> pickAndroidOutputDirectory() async {
-    if (!Platform.isAndroid) {
-      return null;
-    }
-
-    final result = await _androidSafChannel.invokeMapMethod<String, Object?>(
-      'pickOutputDirectory',
-    );
-    if (result == null) {
-      return null;
-    }
-
-    return AndroidOutputDirectory.fromMap(result);
-  }
-
-  Future<String?> saveFileToAndroidDirectory({
-    required AndroidOutputDirectory directory,
-    required String sourcePath,
-    String? fileName,
-    bool overwrite = false,
-  }) async {
-    if (!Platform.isAndroid) {
-      return null;
-    }
-
-    final resolvedFileName = fileName?.trim().isNotEmpty == true
-        ? fileName!.trim()
-        : p.basename(sourcePath);
-    final result = await _androidSafChannel.invokeMapMethod<String, Object?>(
-      'saveFileToDirectory',
-      <String, Object?>{
-        'treeUri': directory.treeUri,
-        'sourcePath': sourcePath,
-        'fileName': resolvedFileName,
-        'overwrite': overwrite,
-      },
-    );
-    return result?['savedUri']?.toString();
-  }
-
-  Future<ConvertAndSaveResult> convertAndSaveToAndroidDirectory(
-    ConvertRequest request,
-    AndroidOutputDirectory directory, {
-    AudioConverterProgressCallback? onProgress,
-    bool overwrite = false,
-  }) async {
-    final result = await convertFile(request, onProgress: onProgress);
-    if (!result.success || result.outputPath == null) {
-      return ConvertAndSaveResult(
-        conversionResult: result,
-        temporaryPath: result.outputPath,
-      );
-    }
-
-    final tempPath = result.outputPath!;
-    try {
-      final savedUri = await saveFileToAndroidDirectory(
-        directory: directory,
-        sourcePath: tempPath,
-        fileName: p.basename(tempPath),
-        overwrite: overwrite,
-      );
-      if (savedUri == null) {
-        return ConvertAndSaveResult(
-          conversionResult: result,
-          temporaryPath: tempPath,
-          saveErrorMessage:
-              'Android export failed: no saved path was returned.',
-        );
-      }
-
-      try {
-        await File(tempPath).delete();
-      } catch (_) {
-        // Cleanup is best-effort.
-      }
-
-      return ConvertAndSaveResult(
-        conversionResult: result.copyWith(outputPath: savedUri),
-        savedPath: savedUri,
-        temporaryPath: tempPath,
-      );
-    } catch (error) {
-      return ConvertAndSaveResult(
-        conversionResult: result,
-        temporaryPath: tempPath,
-        saveErrorMessage: 'Android export failed: $error',
-      );
-    }
+    final pick = await ScopedFileAccess.pickDirectory();
+    return pick.path;
   }
 
   String buildOutputPath({

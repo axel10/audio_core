@@ -19,7 +19,6 @@ class _TranscodeTabState extends State<TranscodeTab> {
   ConverterCapabilities? _capabilities;
   List<String> _inputPaths = [];
   String? _outputDirectory;
-  AndroidOutputDirectory? _androidDirectory;
   ConversionProgress? _progress;
   ConvertResult? _result;
   String? _status;
@@ -72,25 +71,10 @@ class _TranscodeTabState extends State<TranscodeTab> {
   }
 
   Future<void> _pickOutputDirectory() async {
-    if (Platform.isAndroid) {
-      final directory = await widget.audioConverter
-          .pickAndroidOutputDirectory();
-      if (!mounted) return;
-      setState(() {
-        _androidDirectory = directory;
-        _outputDirectory = directory?.displayPath;
-        _status = directory == null
-            ? 'Android output selection cancelled.'
-            : null;
-      });
-      return;
-    }
-
     final directory = await widget.audioConverter.pickOutputDirectory();
     if (!mounted) return;
     setState(() {
       _outputDirectory = directory;
-      _androidDirectory = null;
       _status = directory == null ? 'Output selection cancelled.' : null;
     });
   }
@@ -131,7 +115,6 @@ class _TranscodeTabState extends State<TranscodeTab> {
         bitRate: _supportsBitRate ? _bitRate : null,
         bitRateMode: _supportsBitRate ? _bitRateMode : null,
         aacEncoder: hasAacEncoder ? _aacEncoder : null,
-        androidOutputDirectory: Platform.isAndroid ? _androidDirectory : null,
         onProgress: (progress) {
           if (!mounted) return;
           setState(() {
@@ -400,10 +383,6 @@ class _TranscodeTabState extends State<TranscodeTab> {
                 ],
                 const SizedBox(height: 8),
                 Text(_outputDirectory ?? 'No output directory selected'),
-                if (_androidDirectory != null) ...[
-                  const SizedBox(height: 4),
-                  Text('Android tree: ${_androidDirectory!.treeUri}'),
-                ],
                 const SizedBox(height: 8),
                 ElevatedButton.icon(
                   onPressed: _busy ? null : _pickOutputDirectory,

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:audio_core/audio_core.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:scoped_file_access/scoped_file_access.dart';
 
 class AppleMusicFileEntry {
   AppleMusicFileEntry({required this.path, required this.relativePath});
@@ -293,15 +294,16 @@ class _AppleDirectoryTabState extends State<AppleDirectoryTab> {
 
     await _endScopedDirectoryAccess();
 
-    final began = await widget.controller.beginScopedAccess(
-      path: normalizedPath,
+    final lease = await ScopedFileAccess.hold(
+      normalizedPath,
+      holder: ScopedAccessHolder.scanner,
     );
-    if (!began) {
+    if (!lease.granted) {
       return false;
     }
 
     _scopedDirectoryPath = normalizedPath;
-    await widget.controller.registerPersistentAccess(path: normalizedPath);
+    await ScopedFileAccess.registerPersistentGrant(normalizedPath);
     return true;
   }
 
@@ -312,7 +314,10 @@ class _AppleDirectoryTabState extends State<AppleDirectoryTab> {
     }
 
     _scopedDirectoryPath = null;
-    await widget.controller.endScopedAccess(path: scopedPath);
+    await ScopedFileAccess.release(
+      scopedPath,
+      holder: ScopedAccessHolder.scanner,
+    );
   }
 
   @override

@@ -7,11 +7,10 @@ import '../rust/api/simple_api.dart' as rust;
 import '../rust/api/simple/controller.dart' show PlaybackErrorKind;
 import '../rust/api/simple/equalizer.dart';
 import '../rust/api/simple/reverb.dart';
+import 'package:scoped_file_access/scoped_file_access.dart';
 import '../track_metadata.dart';
 import '../track_metadata_update.dart';
 import '../audio_details.dart';
-import '../apple_file_access.dart';
-import '../apple_file_access_holder.dart';
 import 'audio_engine_interface.dart';
 import 'flutter_taglib_metadata_bridge.dart';
 import 'track_artwork_support.dart';
@@ -52,8 +51,8 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
   final _statusController = StreamController<AudioStatus>.broadcast();
   StreamSubscription? _subscription;
   Timer? _crossfadeCleanupTimer;
-  final List<AppleFileAccessLease> _preparedWriteLeases =
-      <AppleFileAccessLease>[];
+  final List<ScopedAccessLease> _preparedWriteLeases =
+      <ScopedAccessLease>[];
   double _currentVolume = 1.0;
 
   static bool _isLocalFilePath(String path) {
@@ -79,12 +78,12 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
   Future<void> _acquireExclusivePlaybackLease(String path) async {
     if (!_isApple) return;
     if (_isLocalFilePath(path)) {
-      await AppleFileAccess.holdExclusive(
-        path: path,
-        holder: AppleFileAccessHolder.playback,
+      await ScopedFileAccess.holdExclusive(
+        path,
+        holder: ScopedAccessHolder.playback,
       );
     } else {
-      await AppleFileAccess.releaseAll(holder: AppleFileAccessHolder.playback);
+      await ScopedFileAccess.releaseHolder(ScopedAccessHolder.playback);
     }
   }
 
@@ -152,7 +151,7 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
         final lease = _preparedWriteLeases.removeLast();
         await lease.release();
       }
-      await AppleFileAccess.releaseAll(holder: AppleFileAccessHolder.playback);
+      await ScopedFileAccess.releaseHolder(ScopedAccessHolder.playback);
     }
   }
 
@@ -161,7 +160,7 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
     _cancelCrossfadeCleanup();
     await _disposeNativeAudio();
     if (_isApple) {
-      await AppleFileAccess.releaseAll(holder: AppleFileAccessHolder.playback);
+      await ScopedFileAccess.releaseHolder(ScopedAccessHolder.playback);
     }
   }
 
@@ -186,9 +185,9 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
     _cancelCrossfadeCleanup();
     try {
       if (_isApple && _isLocalFilePath(path)) {
-        await AppleFileAccess.hold(
-          path: path,
-          holder: AppleFileAccessHolder.playback,
+        await ScopedFileAccess.hold(
+          path,
+          holder: ScopedAccessHolder.playback,
         );
       }
       await _crossfadeNativeAudio(path, duration.inMilliseconds);
@@ -219,9 +218,9 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
     try {
       if (_isApple && _isLocalFilePath(path)) {
         // 先持有目标曲目而不立刻释放旧曲目，确保旧曲目淡出期间仍有读取权限。
-        await AppleFileAccess.hold(
-          path: path,
-          holder: AppleFileAccessHolder.playback,
+        await ScopedFileAccess.hold(
+          path,
+          holder: ScopedAccessHolder.playback,
         );
       }
       final resolvedTargetVolume = (targetVolume ?? _currentVolume)
@@ -357,10 +356,10 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
   @override
   Future<Float32List> getAudioPcm({String? path, int sampleStride = 0}) async {
     if (_isApple && path != null && path.isNotEmpty) {
-      return AppleFileAccess.withRead(
+      return ScopedFileAccess.withReadAccess(
         path,
-        () => rust.getAudioPcm(
-          path: path,
+        (readablePath) => rust.getAudioPcm(
+          path: readablePath,
           sampleStride: BigInt.from(sampleStride),
         ),
       );
@@ -374,9 +373,9 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
   @override
   Future<int> getAudioPcmChannelCount({String? path}) async {
     if (_isApple && path != null && path.isNotEmpty) {
-      return AppleFileAccess.withRead(
+      return ScopedFileAccess.withReadAccess(
         path,
-        () => rust.getAudioPcmChannelCount(path: path),
+        (readablePath) => rust.getAudioPcmChannelCount(path: readablePath),
       );
     }
     return rust.getAudioPcmChannelCount(path: path);
@@ -409,14 +408,14 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
 
   @override
   Future<String?> extractFingerprint(String path) async {
-    Future<String?> run() => _fingerprintOverride != null
-        ? _fingerprintOverride(path)
-        : rust.getAudioFingerprint(path: path);
+    Future<String?> run(String targetPath) => _fingerprintOverride != null
+        ? _fingerprintOverride(targetPath)
+        : rust.getAudioFingerprint(path: targetPath);
     try {
       if (_isApple && _isLocalFilePath(path)) {
-        return await AppleFileAccess.withRead(path, run);
+        return await ScopedFileAccess.withReadAccess(path, run);
       }
-      return await run();
+      return await run(path);
     } catch (e) {
       return null;
     }
@@ -434,9 +433,9 @@ class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
           ? _loadedAudioPathOverride()
           : await rust.getLoadedAudioPath();
       if (currentPath != null && _isLocalFilePath(currentPath)) {
-        final lease = await AppleFileAccess.hold(
-          path: currentPath,
-          holder: AppleFileAccessHolder.writer,
+        final lease = await ScopedFileAccess.hold(
+          currentPath,
+          holder: ScopedAccessHolder.writer,
         );
         _preparedWriteLeases.add(lease);
       }

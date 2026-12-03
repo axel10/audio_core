@@ -1,26 +1,19 @@
-import 'package:audio_core/audio_core.dart';
 import 'package:audio_core/src/audio_engine/rust_audio_engine.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:scoped_file_access/scoped_file_access.dart';
 
-class _PlaybackRecordingGateway implements AppleFileAccessGateway {
+class _PlaybackRecordingHostApi extends AppleFileAccessHostApi {
   final List<String> calls = <String>[];
 
   @override
-  Future<bool> beginScopedAccess({
-    required String path,
-    required String holder,
-  }) async {
-    calls.add('begin:$holder:$path');
-    return true;
-  }
+  Future<AppleDirectoryPickResult> pickAndAuthorizeDirectory() async =>
+      AppleDirectoryPickResult();
 
   @override
-  Future<void> endScopedAccess({
-    required String path,
-    required String holder,
-  }) async {
-    calls.add('end:$holder:$path');
-  }
+  Future<List<String>?> pickAndAuthorizeFiles({
+    List<String>? extensions,
+    required bool allowMultiple,
+  }) async => null;
 
   @override
   Future<bool> registerPersistentAccess(String path) async {
@@ -43,31 +36,37 @@ class _PlaybackRecordingGateway implements AppleFileAccessGateway {
   Future<String?> resolveBookmarkPath(String path) async => null;
 
   @override
-  Future<String?> pickAndAuthorizeDirectory() async => null;
+  Future<bool> beginScopedAccess(String path, String holder) async {
+    calls.add('begin:$holder:$path');
+    return true;
+  }
 
   @override
-  Future<List<String>?> pickAndAuthorizeFiles({
-    List<String>? extensions,
-    bool allowMultiple = false,
-  }) async => null;
+  Future<void> endScopedAccess(String path, String holder) async {
+    calls.add('end:$holder:$path');
+  }
+
+  @override
+  Future<String?> getDirectoryDisplayName(String path) async => null;
+
+  @override
+  Future<List<String>> drainPendingOpenedFiles() async => const <String>[];
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  late _PlaybackRecordingGateway gateway;
+  late _PlaybackRecordingHostApi hostApi;
 
   setUp(() {
-    gateway = _PlaybackRecordingGateway();
-    AppleFileAccess.setGatewayForTest(
-      gateway,
-      isSupportedOverride: true,
-      isIOSOverride: true,
+    hostApi = _PlaybackRecordingHostApi();
+    ScopedFileAccess.setBackendForTest(
+      AppleScopedFileAccessBackend(hostApi: hostApi),
     );
   });
 
   tearDown(() {
-    AppleFileAccess.setGatewayForTest(null);
+    ScopedFileAccess.setBackendForTest(null);
   });
 
   test('load 独占持有当前本地曲目，切到远程流时释放本地 playback 租约', () async {
@@ -80,23 +79,23 @@ void main() {
 
     await engine.load('/ext/album/1.flac');
     expect(
-      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.playback),
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.playback),
       equals(<String>{'/ext/album/1.flac'}),
     );
 
     await engine.load('/ext/album/2.flac');
     expect(
-      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.playback),
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.playback),
       equals(<String>{'/ext/album/2.flac'}),
     );
     expect(
-      gateway.calls,
-      contains('end:${AppleFileAccessHolder.playback}:/ext/album/1.flac'),
+      hostApi.calls,
+      contains('end:${ScopedAccessHolder.playback}:/ext/album/1.flac'),
     );
 
     await engine.load('http://127.0.0.1:8080/proxy/track.mp3');
     expect(
-      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.playback),
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.playback),
       isEmpty,
     );
 
@@ -119,20 +118,20 @@ void main() {
 
     // 淡入刚启动：新旧曲目必须同时保有 playback 租约
     expect(
-      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.playback),
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.playback),
       equals(<String>{'/ext/album/1.flac', '/ext/album/2.flac'}),
     );
 
     // 等待 duration(120ms) + 150ms 缓冲后，旧曲目租约应自动回收
     await Future<void>.delayed(const Duration(milliseconds: 350));
     expect(
-      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.playback),
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.playback),
       equals(<String>{'/ext/album/2.flac'}),
     );
 
     await engine.stop();
     expect(
-      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.playback),
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.playback),
       isEmpty,
     );
     await engine.dispose();
@@ -146,8 +145,8 @@ void main() {
       disposeAudioOverride: () async {},
       fingerprintOverride: (path) async {
         expect(
-          gateway.calls,
-          contains('begin:${AppleFileAccessHolder.reader}:/ext/album/fp.flac'),
+          hostApi.calls,
+          contains('begin:${ScopedAccessHolder.reader}:/ext/album/fp.flac'),
         );
         return 'fp-123';
       },
@@ -156,14 +155,14 @@ void main() {
     final fp = await engine.extractFingerprint('/ext/album/fp.flac');
     expect(fp, 'fp-123');
     expect(
-      gateway.calls,
+      hostApi.calls,
       containsAllInOrder(<String>[
-        'begin:${AppleFileAccessHolder.reader}:/ext/album/fp.flac',
-        'end:${AppleFileAccessHolder.reader}:/ext/album/fp.flac',
+        'begin:${ScopedAccessHolder.reader}:/ext/album/fp.flac',
+        'end:${ScopedAccessHolder.reader}:/ext/album/fp.flac',
       ]),
     );
 
-    gateway.calls.clear();
+    hostApi.calls.clear();
     final remoteEngine = RustAudioEngine(
       isAppleOverride: true,
       loadAudioOverride: (_) async {},
@@ -175,13 +174,13 @@ void main() {
       await remoteEngine.extractFingerprint('https://example.com/a.flac'),
       'fp-remote',
     );
-    expect(gateway.calls, isEmpty);
+    expect(hostApi.calls, isEmpty);
 
     await engine.dispose();
     await remoteEngine.dispose();
   });
 
-  test('prepareForFileWrite / finishFileWrite 统一经由 AppleFileAccess 管理 writer 租约', () async {
+  test('prepareForFileWrite / finishFileWrite 统一经由 ScopedFileAccess 管理 writer 租约', () async {
     final engine = RustAudioEngine(
       isAppleOverride: true,
       loadAudioOverride: (_) async {},
@@ -194,41 +193,41 @@ void main() {
 
     await engine.prepareForFileWrite();
     expect(
-      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.writer),
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.writer),
       equals(<String>{'/ext/album/writing.flac'}),
     );
     expect(
-      gateway.calls,
-      contains('begin:${AppleFileAccessHolder.writer}:/ext/album/writing.flac'),
+      hostApi.calls,
+      contains('begin:${ScopedAccessHolder.writer}:/ext/album/writing.flac'),
     );
 
     // 嵌套调用去重且仅在最外层 finish 时真正释放
     await engine.prepareForFileWrite();
     await engine.finishFileWrite();
     expect(
-      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.writer),
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.writer),
       equals(<String>{'/ext/album/writing.flac'}),
     );
 
     await engine.finishFileWrite();
     expect(
-      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.writer),
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.writer),
       isEmpty,
     );
     expect(
-      gateway.calls,
-      contains('end:${AppleFileAccessHolder.writer}:/ext/album/writing.flac'),
+      hostApi.calls,
+      contains('end:${ScopedAccessHolder.writer}:/ext/album/writing.flac'),
     );
 
     // 未配对 finish 时，dispose 也应兜底清理 writer 租约
     await engine.prepareForFileWrite();
     expect(
-      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.writer),
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.writer),
       isNotEmpty,
     );
     await engine.dispose();
     expect(
-      AppleFileAccess.heldPaths(holder: AppleFileAccessHolder.writer),
+      ScopedFileAccess.heldPaths(holder: ScopedAccessHolder.writer),
       isEmpty,
     );
   });

@@ -4,12 +4,13 @@
 
 list(APPEND FLUTTER_PLUGIN_LIST
   desktop_drop
+  file_selector_windows
   flutter_media_session
 )
 
 list(APPEND FLUTTER_FFI_PLUGIN_LIST
-  audio_core
   jni
+  audio_core
 )
 
 set(PLUGIN_BUNDLED_LIBRARIES)

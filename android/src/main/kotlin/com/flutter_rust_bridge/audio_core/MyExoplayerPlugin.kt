@@ -42,13 +42,7 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.TransformationRequest
 
-import android.os.Environment
 import android.provider.DocumentsContract
-import android.webkit.MimeTypeMap
-import androidx.documentfile.provider.DocumentFile
-import java.io.FileInputStream
-import java.util.Locale
-
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -57,7 +51,6 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
-import io.flutter.plugin.common.PluginRegistry.ActivityResultListener
 import io.flutter.plugin.common.PluginRegistry.RequestPermissionsResultListener
 import com.flutter_rust_bridge.audio_core.extractor.DsfExtractor
 import com.flutter_rust_bridge.audio_core.extractor.FfmpegExtractor
@@ -97,7 +90,6 @@ class MyExoplayerPlugin :
     FlutterPlugin,
     MethodCallHandler,
     ActivityAware,
-    ActivityResultListener,
     RequestPermissionsResultListener {
     private interface VolumeFadeCallback {
         fun onUpdate(progress: Float)
@@ -155,7 +147,6 @@ class MyExoplayerPlugin :
         private const val MAIN_PLAYER_ID = "main"
         private const val CROSSFADE_PLAYER_ID = "crossfade"
         private const val REQUEST_READ_MEDIA = 4892
-        private const val REQUEST_PICK_OUTPUT_DIRECTORY = 42109
 
         init {
             try {
@@ -229,12 +220,10 @@ class MyExoplayerPlugin :
     private lateinit var channel: MethodChannel
     private lateinit var mediaLibraryChannel: MethodChannel
     private lateinit var fftEventChannel: EventChannel
-    private lateinit var safChannel: MethodChannel
     private lateinit var usbExclusiveChannel: MethodChannel
     private lateinit var usbExclusiveEventChannel: EventChannel
     private var usbExclusiveEventSink: EventChannel.EventSink? = null
     private var usbExclusiveManager: UsbExclusiveManager? = null
-    private var pendingDirectoryResult: Result? = null
     private var context: Context? = null
     private var activity: Activity? = null
     private var activityBinding: ActivityPluginBinding? = null
@@ -375,9 +364,6 @@ class MyExoplayerPlugin :
             }
         })
         
-        safChannel = MethodChannel(flutterPluginBinding.binaryMessenger, "com.example.audio_converter/saf")
-        safChannel.setMethodCallHandler(safMethodCallHandler)
-
         val usbManager = UsbExclusiveManager(flutterPluginBinding.applicationContext) { eventType, statusJson ->
             usbExclusiveEventSink?.success(
                 mapOf(
@@ -1654,44 +1640,6 @@ class MyExoplayerPlugin :
         ctx.rustReverbProcessor.release()
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (requestCode == REQUEST_PICK_OUTPUT_DIRECTORY) {
-            val result = pendingDirectoryResult
-            pendingDirectoryResult = null
-
-            if (result == null) {
-                return true
-            }
-
-            val safeActivity = activity ?: run {
-                result.error("no_activity", "Android activity is not available.", null)
-                return true
-            }
-
-            if (resultCode != Activity.RESULT_OK || data == null || data.data == null) {
-                result.success(null)
-                return true
-            }
-
-            val treeUri = data.data!!
-            val takeFlags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            try {
-                safeActivity.contentResolver.takePersistableUriPermission(treeUri, takeFlags)
-            } catch (error: SecurityException) {
-                NativeLog.w("AudioCore", "Failed to persist SAF permission for $treeUri: ${error.message}")
-            }
-
-            val response = mapOf(
-                "treeUri" to treeUri.toString(),
-                "displayPath" to resolveDisplayPath(treeUri)
-            )
-            result.success(response)
-            return true
-        }
-
-        return false
-    }
-
     @OptIn(UnstableApi::class)
     private fun handleConvertFileWithTransformer(
         inputPath: String,
@@ -1809,421 +1757,6 @@ class MyExoplayerPlugin :
         }
     }
 
-    private val safMethodCallHandler = MethodCallHandler { call, originalResult ->
-        val result = MainThreadResult(originalResult)
-        when (call.method) {
-            "pickOutputDirectory" -> {
-                pickOutputDirectory(result)
-            }
-            "saveFileToDirectory" -> {
-                saveFileToDirectory(call.arguments, result)
-            }
-            "fileExistsInDirectory" -> {
-                fileExistsInDirectory(call.arguments, result)
-            }
-            "directoryExists" -> {
-                directoryExists(call.arguments, result)
-            }
-            "listMusicFilesInDirectory" -> {
-                listMusicFilesInDirectory(call.arguments, result)
-            }
-            else -> {
-                result.notImplemented()
-            }
-        }
-    }
-
-    private fun pickOutputDirectory(result: Result) {
-        val safeActivity = activity ?: run {
-            result.error("no_activity", "Android activity is not available.", null)
-            return
-        }
-        if (pendingDirectoryResult != null) {
-            result.error("already_active", "A directory picker is already active.", null)
-            return
-        }
-
-        pendingDirectoryResult = result
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val initialUri = DocumentsContract.buildDocumentUri(
-                    "com.android.externalstorage.documents",
-                    "primary:${Environment.DIRECTORY_MUSIC}"
-                )
-                putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri)
-            }
-        }
-
-        try {
-            safeActivity.startActivityForResult(intent, REQUEST_PICK_OUTPUT_DIRECTORY)
-        } catch (error: Exception) {
-            pendingDirectoryResult = null
-            result.error("directory_picker_failed", error.message, null)
-        }
-    }
-
-    private fun saveFileToDirectory(arguments: Any?, result: Result) {
-        val safeActivity = activity ?: run {
-            result.error("no_activity", "Android activity is not available.", null)
-            return
-        }
-        if (arguments !is Map<*, *>) {
-            result.error("invalid_arguments", "Expected a map of arguments.", null)
-            return
-        }
-
-        val treeUriString = arguments["treeUri"]?.toString()
-        val sourcePath = arguments["sourcePath"]?.toString()
-        val fileName = arguments["fileName"]?.toString()
-        val overwrite = arguments["overwrite"] as? Boolean ?: false
-
-        if (treeUriString.isNullOrEmpty()) {
-            result.error("invalid_arguments", "Missing treeUri.", null)
-            return
-        }
-        if (sourcePath.isNullOrEmpty()) {
-            result.error("invalid_arguments", "Missing sourcePath.", null)
-            return
-        }
-        if (fileName.isNullOrEmpty()) {
-            result.error("invalid_arguments", "Missing fileName.", null)
-            return
-        }
-
-        val treeUri = Uri.parse(treeUriString)
-        val resolver = safeActivity.contentResolver
-
-        Thread {
-            try {
-                val tree = DocumentFile.fromTreeUri(safeActivity, treeUri)
-                if (tree == null) {
-                    result.error("save_failed", "Failed to resolve the selected directory.", null)
-                    return@Thread
-                }
-
-                var currentDir: DocumentFile = tree
-                val pathSegments = fileName.replace('\\', '/').split("/").filter { it.isNotEmpty() }
-                if (pathSegments.isEmpty()) {
-                    result.error("save_failed", "Invalid fileName: $fileName", null)
-                    return@Thread
-                }
-
-                for (i in 0 until pathSegments.size - 1) {
-                    val segment = pathSegments[i]
-                    var nextDir = currentDir.findFile(segment)
-                    if (nextDir == null) {
-                        nextDir = currentDir.createDirectory(segment)
-                    }
-                    if (nextDir == null || !nextDir.isDirectory) {
-                        result.error("save_failed", "Failed to resolve or create directory segment: $segment", null)
-                        return@Thread
-                    }
-                    currentDir = nextDir
-                }
-
-                val actualFileName = pathSegments.last()
-                var resolvedFileName = actualFileName
-                if (overwrite) {
-                    val existing = currentDir.findFile(actualFileName)
-                    existing?.delete()
-                } else {
-                    val existing = currentDir.findFile(actualFileName)
-                    if (existing != null) {
-                        val dotIndex = actualFileName.lastIndexOf('.')
-                        val baseName = if (dotIndex >= 0) actualFileName.substring(0, dotIndex) else actualFileName
-                        val ext = if (dotIndex >= 0) actualFileName.substring(dotIndex) else ""
-                        var index = 1
-                        var candidate = "$baseName ($index)$ext"
-                        while (currentDir.findFile(candidate) != null && index < 1000) {
-                            index++
-                            candidate = "$baseName ($index)$ext"
-                        }
-                        resolvedFileName = candidate
-                    }
-                }
-
-                val created = currentDir.createFile(mimeTypeForFileName(resolvedFileName), resolvedFileName)
-                if (created == null) {
-                    result.error("save_failed", "Failed to create the output file.", null)
-                    return@Thread
-                }
-
-                try {
-                    val sourceFile = java.io.File(sourcePath)
-                    FileInputStream(sourceFile).use { fileIn ->
-                        resolver.openFileDescriptor(created.uri, "w")?.use { pfd ->
-                            java.io.FileOutputStream(pfd.fileDescriptor).use { fileOut ->
-                                val inChannel = fileIn.channel
-                                val outChannel = fileOut.channel
-                                inChannel.transferTo(0, inChannel.size(), outChannel)
-                            }
-                        } ?: throw java.io.IOException("Failed to open output file descriptor.")
-                    }
-                } catch (e: Exception) {
-                    result.error("save_failed", e.message, null)
-                    return@Thread
-                }
-
-                val response = mapOf(
-                    "savedUri" to created.uri.toString(),
-                    "displayPath" to resolveDisplayPath(treeUri) + "/" + pathSegments.dropLast(1).joinToString("/") + (if (pathSegments.size > 1) "/" else "") + resolvedFileName
-                )
-                result.success(response)
-            } catch (error: java.io.IOException) {
-                NativeLog.e("AudioCore", "Failed to copy output file into SAF directory", error)
-                result.error("save_failed", error.message, null)
-            } catch (error: Exception) {
-                NativeLog.e("AudioCore", "Unexpected error copying output file into SAF directory", error)
-                result.error("save_failed", error.message, null)
-            }
-        }.start()
-    }
-
-    private fun fileExistsInDirectory(arguments: Any?, result: Result) {
-        val safeActivity = activity ?: run {
-            result.error("no_activity", "Android activity is not available.", null)
-            return
-        }
-        if (arguments !is Map<*, *>) {
-            result.error("invalid_arguments", "Expected a map of arguments.", null)
-            return
-        }
-
-        val treeUriString = arguments["treeUri"]?.toString()
-        val fileName = arguments["fileName"]?.toString()
-
-        if (treeUriString.isNullOrEmpty()) {
-            result.error("invalid_arguments", "Missing treeUri.", null)
-            return
-        }
-        if (fileName.isNullOrEmpty()) {
-            result.error("invalid_arguments", "Missing fileName.", null)
-            return
-        }
-
-        val treeUri = Uri.parse(treeUriString)
-        Thread {
-            try {
-                val tree = DocumentFile.fromTreeUri(safeActivity, treeUri)
-                if (tree == null) {
-                    result.success(false)
-                    return@Thread
-                }
-
-                var currentDir: DocumentFile = tree
-                val pathSegments = fileName.replace('\\', '/').split("/").filter { it.isNotEmpty() }
-                if (pathSegments.isEmpty()) {
-                    result.success(false)
-                    return@Thread
-                }
-
-                for (i in 0 until pathSegments.size - 1) {
-                    val segment = pathSegments[i]
-                    val nextDir = currentDir.findFile(segment)
-                    if (nextDir == null || !nextDir.isDirectory) {
-                        result.success(false)
-                        return@Thread
-                    }
-                    currentDir = nextDir
-                }
-
-                val actualFileName = pathSegments.last()
-                val existing = currentDir.findFile(actualFileName)
-                result.success(existing != null && existing.isFile)
-            } catch (e: Exception) {
-                result.success(false)
-            }
-        }.start()
-    }
-
-    private fun directoryExists(arguments: Any?, result: Result) {
-        val safeActivity = activity ?: run {
-            result.error("no_activity", "Android activity is not available.", null)
-            return
-        }
-        if (arguments !is Map<*, *>) {
-            result.error("invalid_arguments", "Expected a map of arguments.", null)
-            return
-        }
-
-        val treeUriString = arguments["treeUri"]?.toString()
-        if (treeUriString.isNullOrEmpty()) {
-            result.error("invalid_arguments", "Missing treeUri.", null)
-            return
-        }
-
-        val treeUri = Uri.parse(treeUriString)
-        Thread {
-            try {
-                val tree = DocumentFile.fromTreeUri(safeActivity, treeUri)
-                val exists = tree != null && tree.exists() && tree.isDirectory
-                result.success(exists)
-            } catch (e: Exception) {
-                result.success(false)
-            }
-        }.start()
-    }
-
-    private fun listMusicFilesInDirectory(arguments: Any?, result: Result) {
-        val safeActivity = activity ?: context ?: run {
-            result.error("no_context", "Android context is not available.", null)
-            return
-        }
-        if (arguments !is Map<*, *>) {
-            result.error("invalid_arguments", "Expected a map of arguments.", null)
-            return
-        }
-
-        val treeUriString = arguments["treeUri"]?.toString()
-        val relativeSubPath = arguments["relativeSubPath"]?.toString() ?: ""
-        
-        if (treeUriString.isNullOrEmpty()) {
-            result.error("invalid_arguments", "Missing treeUri.", null)
-            return
-        }
-
-        val treeUri = Uri.parse(treeUriString)
-        val resolver = safeActivity.contentResolver
-
-        Thread {
-            try {
-                val tree = DocumentFile.fromTreeUri(safeActivity, treeUri)
-                if (tree == null) {
-                    result.error("list_failed", "Failed to resolve the selected directory.", null)
-                    return@Thread
-                }
-
-                var targetDir: DocumentFile = tree
-                if (relativeSubPath.isNotEmpty() && relativeSubPath != ".") {
-                    val segments = relativeSubPath.replace('\\', '/').split("/").filter { it.isNotEmpty() }
-                    for (segment in segments) {
-                        val nextDir = targetDir.findFile(segment)
-                        if (nextDir == null || !nextDir.isDirectory) {
-                            result.success(emptyList<String>())
-                            return@Thread
-                        }
-                        targetDir = nextDir
-                    }
-                }
-
-                val musicFiles = mutableListOf<String>()
-                val customExtensions = (arguments["extensions"] as? List<*>)
-                    ?.filterIsInstance<String>()
-                    ?.map { it.lowercase().removePrefix(".") }
-                    ?.toSet()
-                val supportedExtensions = if (!customExtensions.isNullOrEmpty()) {
-                    customExtensions
-                } else {
-                    setOf(
-                        "aac", "aif", "aiff", "alac", "ape", "caf", "dff",
-                        "dsf", "flac", "m4a", "m4b", "m4p", "mid", "midi",
-                        "mp3", "ogg", "opus", "wav", "webm", "wma"
-                    )
-                }
-
-                val targetDocId = DocumentsContract.getDocumentId(targetDir.uri)
-                val queue = java.util.ArrayDeque<Pair<String, String>>()
-                queue.add(Pair(targetDocId, ""))
-
-                var count = 0
-                val maxFilesLimit = 15000
-
-                while (queue.isNotEmpty()) {
-                    val (currentDocId, relativePrefix) = queue.poll()
-                    
-                    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, currentDocId)
-                    val projection = arrayOf(
-                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                        DocumentsContract.Document.COLUMN_MIME_TYPE
-                    )
-
-                    var cursor: android.database.Cursor? = null
-                    try {
-                        cursor = resolver.query(childrenUri, projection, null, null, null)
-                        if (cursor != null) {
-                            val idIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                            val nameIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                            val mimeIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-
-                            while (cursor.moveToNext()) {
-                                val childId = cursor.getString(idIndex)
-                                val displayName = cursor.getString(nameIndex) ?: ""
-                                val mimeType = cursor.getString(mimeIndex) ?: ""
-
-                                if (displayName.startsWith(".") || displayName.startsWith("._")) {
-                                    continue
-                                }
-
-                                val relativePath = if (relativePrefix.isEmpty()) {
-                                    displayName
-                                } else {
-                                    "$relativePrefix/$displayName"
-                                }
-
-                                if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
-                                    queue.add(Pair(childId, relativePath))
-                                } else {
-                                    val ext = getExtension(displayName).lowercase()
-                                    if (supportedExtensions.contains(ext)) {
-                                        musicFiles.add(relativePath)
-                                        count++
-                                        if (count >= maxFilesLimit) {
-                                            break
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        NativeLog.w("AudioCore", "Error querying child documents for $currentDocId: ${e.message}")
-                    } finally {
-                        cursor?.close()
-                    }
-                    
-                    if (count >= maxFilesLimit) {
-                        NativeLog.w("AudioCore", "Reached safety scan limit of $maxFilesLimit files via SAF")
-                        break
-                    }
-                }
-
-                result.success(musicFiles)
-            } catch (e: Exception) {
-                result.error("list_failed", e.message, null)
-            }
-        }.start()
-    }
-
-    private fun getExtension(fileName: String): String {
-        val dotIndex = fileName.lastIndexOf('.')
-        return if (dotIndex >= 0 && dotIndex < fileName.length - 1) {
-            fileName.substring(dotIndex + 1)
-        } else {
-            ""
-        }
-    }
-
-    private fun resolveDisplayPath(treeUri: Uri): String {
-        return try {
-            val docId = DocumentsContract.getTreeDocumentId(treeUri)
-            val parts = docId.split(":")
-            if (parts.size > 1) {
-                if ("primary".equals(parts[0], ignoreCase = true)) {
-                    Environment.getExternalStorageDirectory().toString() + "/" + parts[1]
-                } else {
-                    "/storage/" + parts[0] + "/" + parts[1]
-                }
-            } else {
-                treeUri.toString()
-            }
-        } catch (e: Exception) {
-            treeUri.toString()
-        }
-    }
-
     private fun resolvePhysicalPathToSafUri(context: Context, physicalPath: String): Uri? {
         try {
             val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
@@ -2274,17 +1807,6 @@ class MyExoplayerPlugin :
         }
         val resolved = resolvePhysicalPathToSafUri(context, path)
         return resolved?.toString() ?: path
-    }
-
-    private fun mimeTypeForFileName(fileName: String): String {
-        val dotIndex = fileName.lastIndexOf('.')
-        if (dotIndex < 0 || dotIndex == fileName.length - 1) {
-            return "application/octet-stream"
-        }
-
-        val extension = fileName.substring(dotIndex + 1).lowercase(Locale.US)
-        val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
-        return mimeType ?: "application/octet-stream"
     }
 
     private fun ensureLocalPath(path: String): Pair<String, Boolean> {
@@ -2338,7 +1860,6 @@ class MyExoplayerPlugin :
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         channel.setMethodCallHandler(null)
-        safChannel.setMethodCallHandler(null)
         mediaLibraryChannel.setMethodCallHandler(null)
         usbExclusiveChannel.setMethodCallHandler(null)
         usbExclusiveEventChannel.setStreamHandler(null)
@@ -2358,7 +1879,6 @@ class MyExoplayerPlugin :
         }
         activeTransformers.clear()
         pendingMediaLibraryPermissionResult = null
-        activityBinding?.removeActivityResultListener(this)
         activityBinding?.removeRequestPermissionsResultListener(this)
         activityBinding = null
         activity = null
@@ -2367,12 +1887,10 @@ class MyExoplayerPlugin :
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
         activity = binding.activity
         activityBinding = binding
-        binding.addActivityResultListener(this)
         binding.addRequestPermissionsResultListener(this)
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
-        activityBinding?.removeActivityResultListener(this)
         activityBinding?.removeRequestPermissionsResultListener(this)
         activityBinding = null
         activity = null
@@ -2381,12 +1899,10 @@ class MyExoplayerPlugin :
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
         activity = binding.activity
         activityBinding = binding
-        binding.addActivityResultListener(this)
         binding.addRequestPermissionsResultListener(this)
     }
 
     override fun onDetachedFromActivity() {
-        activityBinding?.removeActivityResultListener(this)
         activityBinding?.removeRequestPermissionsResultListener(this)
         activityBinding = null
         activity = null

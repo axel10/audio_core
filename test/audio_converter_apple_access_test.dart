@@ -1,28 +1,20 @@
 import 'package:audio_core/audio_core.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:scoped_file_access/scoped_file_access.dart';
 
-class _OrderRecordingGateway implements AppleFileAccessGateway {
+class _OrderRecordingHostApi extends AppleFileAccessHostApi {
   final List<String> events = <String>[];
   final Set<String> activeScopes = <String>{};
 
   @override
-  Future<bool> beginScopedAccess({
-    required String path,
-    required String holder,
-  }) async {
-    events.add('begin:$holder:$path');
-    activeScopes.add('$holder:$path');
-    return true;
-  }
+  Future<AppleDirectoryPickResult> pickAndAuthorizeDirectory() async =>
+      AppleDirectoryPickResult();
 
   @override
-  Future<void> endScopedAccess({
-    required String path,
-    required String holder,
-  }) async {
-    events.add('end:$holder:$path');
-    activeScopes.remove('$holder:$path');
-  }
+  Future<List<String>?> pickAndAuthorizeFiles({
+    List<String>? extensions,
+    required bool allowMultiple,
+  }) async => null;
 
   @override
   Future<bool> registerPersistentAccess(String path) async => true;
@@ -40,31 +32,39 @@ class _OrderRecordingGateway implements AppleFileAccessGateway {
   Future<String?> resolveBookmarkPath(String path) async => null;
 
   @override
-  Future<String?> pickAndAuthorizeDirectory() async => null;
+  Future<bool> beginScopedAccess(String path, String holder) async {
+    events.add('begin:$holder:$path');
+    activeScopes.add('$holder:$path');
+    return true;
+  }
 
   @override
-  Future<List<String>?> pickAndAuthorizeFiles({
-    List<String>? extensions,
-    bool allowMultiple = false,
-  }) async => null;
+  Future<void> endScopedAccess(String path, String holder) async {
+    events.add('end:$holder:$path');
+    activeScopes.remove('$holder:$path');
+  }
+
+  @override
+  Future<String?> getDirectoryDisplayName(String path) async => null;
+
+  @override
+  Future<List<String>> drainPendingOpenedFiles() async => const <String>[];
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  late _OrderRecordingGateway gateway;
+  late _OrderRecordingHostApi hostApi;
 
   setUp(() {
-    gateway = _OrderRecordingGateway();
-    AppleFileAccess.setGatewayForTest(
-      gateway,
-      isSupportedOverride: true,
-      isIOSOverride: true,
+    hostApi = _OrderRecordingHostApi();
+    ScopedFileAccess.setBackendForTest(
+      AppleScopedFileAccessBackend(hostApi: hostApi),
     );
   });
 
   tearDown(() {
-    AppleFileAccess.setGatewayForTest(null);
+    ScopedFileAccess.setBackendForTest(null);
   });
 
   test('convertFilesToOutputDirectory 在释放输入与输出租约前完成元数据复制', () async {
@@ -78,13 +78,13 @@ void main() {
     final converter = AudioConverter(
       isAppleOverride: true,
       convertFileOverride: (request) async {
-        outputHeldDuringConvert = gateway.activeScopes.contains(
-          '${AppleFileAccessHolder.converter}:$outputDir',
+        outputHeldDuringConvert = hostApi.activeScopes.contains(
+          '${ScopedAccessHolder.converter}:$outputDir',
         );
-        inputHeldDuringConvert = gateway.activeScopes.contains(
-          '${AppleFileAccessHolder.reader}:$inputPath',
+        inputHeldDuringConvert = hostApi.activeScopes.contains(
+          '${ScopedAccessHolder.reader}:$inputPath',
         );
-        gateway.events.add('convert:${request.inputPath}->${request.outputPath}');
+        hostApi.events.add('convert:${request.inputPath}->${request.outputPath}');
         return ConvertResult(
           success: true,
           outputPath: request.outputPath,
@@ -92,13 +92,13 @@ void main() {
         );
       },
       copyMetadataOverride: (sourcePath, targetPath) async {
-        outputHeldDuringMetadataCopy = gateway.activeScopes.contains(
-          '${AppleFileAccessHolder.converter}:$outputDir',
+        outputHeldDuringMetadataCopy = hostApi.activeScopes.contains(
+          '${ScopedAccessHolder.converter}:$outputDir',
         );
-        inputHeldDuringMetadataCopy = gateway.activeScopes.contains(
-          '${AppleFileAccessHolder.reader}:$inputPath',
+        inputHeldDuringMetadataCopy = hostApi.activeScopes.contains(
+          '${ScopedAccessHolder.reader}:$inputPath',
         );
-        gateway.events.add('copyMetadata:$sourcePath->$targetPath');
+        hostApi.events.add('copyMetadata:$sourcePath->$targetPath');
       },
     );
 
@@ -124,17 +124,17 @@ void main() {
       reason: '复制元数据时输入文件读租约必须仍处于激活状态',
     );
     expect(
-      gateway.activeScopes,
+      hostApi.activeScopes,
       isEmpty,
       reason: '转码与元数据复制完成后所有安全作用域必须全部释放',
     );
 
-    final copyIdx = gateway.events.indexWhere((e) => e.startsWith('copyMetadata:'));
-    final endConverterIdx = gateway.events.indexOf(
-      'end:${AppleFileAccessHolder.converter}:$outputDir',
+    final copyIdx = hostApi.events.indexWhere((e) => e.startsWith('copyMetadata:'));
+    final endConverterIdx = hostApi.events.indexOf(
+      'end:${ScopedAccessHolder.converter}:$outputDir',
     );
-    final endReaderIdx = gateway.events.indexOf(
-      'end:${AppleFileAccessHolder.reader}:$inputPath',
+    final endReaderIdx = hostApi.events.indexOf(
+      'end:${ScopedAccessHolder.reader}:$inputPath',
     );
     expect(copyIdx, greaterThan(-1));
     expect(copyIdx, lessThan(endReaderIdx));
@@ -150,11 +150,11 @@ void main() {
     final converter = AudioConverter(
       isAppleOverride: true,
       convertFileOverride: (request) async {
-        outputHeldDuringConvert = gateway.activeScopes.contains(
-          '${AppleFileAccessHolder.converter}:$outputDir',
+        outputHeldDuringConvert = hostApi.activeScopes.contains(
+          '${ScopedAccessHolder.converter}:$outputDir',
         );
-        inputHeldDuringConvert = gateway.activeScopes.contains(
-          '${AppleFileAccessHolder.reader}:$inputPath',
+        inputHeldDuringConvert = hostApi.activeScopes.contains(
+          '${ScopedAccessHolder.reader}:$inputPath',
         );
         return ConvertResult(
           success: true,
@@ -173,6 +173,6 @@ void main() {
     expect(result.success, isTrue);
     expect(outputHeldDuringConvert, isTrue);
     expect(inputHeldDuringConvert, isTrue);
-    expect(gateway.activeScopes, isEmpty);
+    expect(hostApi.activeScopes, isEmpty);
   });
 }

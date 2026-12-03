@@ -3,6 +3,7 @@ import 'dart:ffi' as ffi;
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:scoped_file_access/scoped_file_access.dart';
 import '../fft_processor.dart';
 import '../rust/api/simple/equalizer.dart';
 import '../rust/api/simple/reverb.dart';
@@ -275,7 +276,6 @@ class AndroidAudioEngine with TrackArtworkSupport implements AudioEngine {
     throw UnsupportedError('PCM extraction is not available on Android.');
   }
 
-  static const MethodChannel _taglibChannel = MethodChannel('flutter_taglib');
   static final _CloseDart _closeNativeFd = ffi.DynamicLibrary.process()
       .lookupFunction<ffi.Int32 Function(ffi.Int32), _CloseDart>('close');
 
@@ -299,12 +299,9 @@ class AndroidAudioEngine with TrackArtworkSupport implements AudioEngine {
         !path.startsWith('https://')) {
       // 1. Try zero-copy openFileDescriptor with FFmpeg pipe: protocol
       try {
-        final int? fd = await _taglibChannel.invokeMethod<int>(
-          'openFileDescriptor',
-          {
-            'uri': path,
-            'mode': 'r',
-          },
+        final int? fd = await ScopedFileAccess.openFileDescriptor(
+          path,
+          mode: 'r',
         );
         if (fd != null && fd >= 0) {
           try {

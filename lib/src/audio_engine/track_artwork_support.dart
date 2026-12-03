@@ -1,5 +1,5 @@
 import 'dart:typed_data';
-import '../apple_file_access.dart';
+import 'package:scoped_file_access/scoped_file_access.dart';
 import '../rust/api/simple_api.dart' as rust;
 import '../track_artwork.dart';
 import '../visualizer_player_controller.dart';
@@ -31,27 +31,28 @@ mixin TrackArtworkSupport {
   }) async {
     await AudioCoreController.ensureRustLibInitialized();
     final normalizedPath = normalizeArtworkPath(path);
-    Future<rust.TrackArtworkResult> invoke() => rust.generateTrackArtwork(
-      path: normalizedPath,
-      artworkBytes: artworkBytes,
-      cacheRootPath: normalizeArtworkPath(cacheRootPath),
-      saveLargeArtwork: saveLargeArtwork,
-      thumbnailSize: options.thumbnailSize,
-      meshStylePreset: options.meshStylePreset.index,
-      hueCohesion: options.hueCohesion,
-      paletteBlurRadius: options.paletteBlurRadius,
-      meshMuddyPenaltyMultiplier: options.meshMuddyPenaltyMultiplier,
-      meshPopulationStrength: options.meshPopulationStrength,
-      meshContrastStrength: options.meshContrastStrength,
-      meshHarmonyStrength: options.meshHarmonyStrength,
-      meshVibrancyStrength: options.meshVibrancyStrength,
-    );
+    Future<rust.TrackArtworkResult> invoke(String readablePath) =>
+        rust.generateTrackArtwork(
+          path: readablePath,
+          artworkBytes: artworkBytes,
+          cacheRootPath: normalizeArtworkPath(cacheRootPath),
+          saveLargeArtwork: saveLargeArtwork,
+          thumbnailSize: options.thumbnailSize,
+          meshStylePreset: options.meshStylePreset.index,
+          hueCohesion: options.hueCohesion,
+          paletteBlurRadius: options.paletteBlurRadius,
+          meshMuddyPenaltyMultiplier: options.meshMuddyPenaltyMultiplier,
+          meshPopulationStrength: options.meshPopulationStrength,
+          meshContrastStrength: options.meshContrastStrength,
+          meshHarmonyStrength: options.meshHarmonyStrength,
+          meshVibrancyStrength: options.meshVibrancyStrength,
+        );
 
     final result = (artworkBytes == null &&
-            AppleFileAccess.isSupported &&
+            ScopedFileAccess.usesScopedLeases &&
             _isLocalFilePath(normalizedPath))
-        ? await AppleFileAccess.withRead(normalizedPath, invoke)
-        : await invoke();
+        ? await ScopedFileAccess.withReadAccess(normalizedPath, invoke)
+        : await invoke(normalizedPath);
     return GeneratedTrackArtwork.fromRust(result);
   }
 }

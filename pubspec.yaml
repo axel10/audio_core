@@ -10,13 +10,14 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  file_picker: ^11.0.2
   flutter_rust_bridge: 2.11.1
   flutter_taglib:
     # path: ./flutter_taglib
     git:
       url: https://github.com/axel10/flutter_taglib
       ref: master
+  scoped_file_access:
+    path: ../scoped_file_access
   crypto: ^3.0.6
   meta: ^1.17.0
   path: ^1.9.0
