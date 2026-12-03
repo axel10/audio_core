@@ -15,7 +15,8 @@ import 'audio_engine_interface.dart';
 import 'flutter_taglib_metadata_bridge.dart';
 import 'track_artwork_support.dart';
 
-class RustAudioEngine with TrackArtworkSupport implements AudioEngine {
+class RustAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
+    implements AudioEngine {
   RustAudioEngine({
     @visibleForTesting bool? isAppleOverride,
     @visibleForTesting Future<void> Function(String path)? loadAudioOverride,

@@ -123,7 +123,21 @@ abstract class AudioEngine {
   Future<String> getDecodeEngine();
 
   // File synchronization (locking)
+  //
+  // 写标签必须走 [withFileWriteLease]：它内部完成「引擎暂停读 + 申请写租约」和
+  // 释放，异常路径也会释放。不要直接调下面两个受保护方法，否则漏释放会让文件
+  // 一直处于独占状态（Apple 上表现为后续读写 EPERM）。
+
+  /// 在写标签等文件修改操作期间持有写锁与租约，结束后（含异常）自动释放。
+  ///
+  /// 实现由 [FileWriteLeaseSupport] 统一提供，子类只需 `with
+  /// FileWriteLeaseSupport`，不要各自手写，避免配对逻辑分裂。
+  Future<T> withFileWriteLease<T>(Future<T> Function() action);
+
+  /// 仅供 [withFileWriteLease] 与平台实现内部使用。
   Future<void> prepareForFileWrite();
+
+  /// 仅供 [withFileWriteLease] 与平台实现内部使用。
   Future<void> finishFileWrite();
 
   // Native metadata updates
@@ -217,4 +231,30 @@ Future<List<double>> loadWaveformFromRust({
     return ScopedFileAccess.withReadAccess(path, invoke);
   }
   return invoke(path);
+}
+
+/// [AudioEngine.withFileWriteLease] 的唯一实现。
+///
+/// 各引擎 `with FileWriteLeaseSupport` 即可，不要各自手写配对逻辑——那是
+/// 「写完忘了释放」这类 bug 的来源。释放失败会被吞掉，以免掩盖业务侧的原始错误。
+///
+/// 不加 `on AudioEngine` 约束：`class X with M implements AudioEngine` 的 mixin
+/// 应用发生在 `implements` 之前，`on` 约束会因为父类是 Object 而失败。
+mixin FileWriteLeaseSupport {
+  Future<void> prepareForFileWrite();
+
+  Future<void> finishFileWrite();
+
+  Future<T> withFileWriteLease<T>(Future<T> Function() action) async {
+    await prepareForFileWrite();
+    try {
+      return await action();
+    } finally {
+      try {
+        await finishFileWrite();
+      } catch (_) {
+        // 释放失败不能掩盖 action 的真实错误（原实现用 catchError 静默吞掉）。
+      }
+    }
+  }
 }

@@ -70,6 +70,9 @@ void main() {
   test('convertFilesToOutputDirectory 在释放输入与输出租约前完成元数据复制', () async {
     const inputPath = '/ext/in/track.flac';
     const outputDir = '/ext/out';
+    // 输出目录租约由 withWritableFile → _withTransient 统一用 writer holder 持有，
+    // 不再由业务层用 converter holder 手工申请。
+    const outputHolder = ScopedAccessHolder.writer;
     bool outputHeldDuringConvert = false;
     bool inputHeldDuringConvert = false;
     bool outputHeldDuringMetadataCopy = false;
@@ -79,7 +82,7 @@ void main() {
       isAppleOverride: true,
       convertFileOverride: (request) async {
         outputHeldDuringConvert = hostApi.activeScopes.contains(
-          '${ScopedAccessHolder.converter}:$outputDir',
+          '$outputHolder:$outputDir',
         );
         inputHeldDuringConvert = hostApi.activeScopes.contains(
           '${ScopedAccessHolder.reader}:$inputPath',
@@ -93,7 +96,7 @@ void main() {
       },
       copyMetadataOverride: (sourcePath, targetPath) async {
         outputHeldDuringMetadataCopy = hostApi.activeScopes.contains(
-          '${ScopedAccessHolder.converter}:$outputDir',
+          '$outputHolder:$outputDir',
         );
         inputHeldDuringMetadataCopy = hostApi.activeScopes.contains(
           '${ScopedAccessHolder.reader}:$inputPath',
@@ -130,9 +133,7 @@ void main() {
     );
 
     final copyIdx = hostApi.events.indexWhere((e) => e.startsWith('copyMetadata:'));
-    final endConverterIdx = hostApi.events.indexOf(
-      'end:${ScopedAccessHolder.converter}:$outputDir',
-    );
+    final endConverterIdx = hostApi.events.indexOf('end:$outputHolder:$outputDir');
     final endReaderIdx = hostApi.events.indexOf(
       'end:${ScopedAccessHolder.reader}:$inputPath',
     );
@@ -144,6 +145,8 @@ void main() {
   test('convertToOutputDirectory 先持有输出目录租约再执行转码并在结束后释放', () async {
     const inputPath = '/ext/in/solo.wav';
     const outputDir = '/ext/out';
+    // 同前：holder 已统一为 writer。
+    const outputHolder = ScopedAccessHolder.writer;
     bool outputHeldDuringConvert = false;
     bool inputHeldDuringConvert = false;
 
@@ -151,7 +154,7 @@ void main() {
       isAppleOverride: true,
       convertFileOverride: (request) async {
         outputHeldDuringConvert = hostApi.activeScopes.contains(
-          '${ScopedAccessHolder.converter}:$outputDir',
+          '$outputHolder:$outputDir',
         );
         inputHeldDuringConvert = hostApi.activeScopes.contains(
           '${ScopedAccessHolder.reader}:$inputPath',

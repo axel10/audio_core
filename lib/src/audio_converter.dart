@@ -102,6 +102,30 @@ class ConvertRequest {
   final List<String>? customArgs;
   final bool useSystemEncoder;
 
+  /// 只用于覆盖 [outputPath]：`withWritableFile` 会把目标路径换成临时 staging
+  /// 路径交给转换器，转换完成后再改回逻辑目标路径。
+  ConvertRequest copyWith({String? outputPath}) {
+    return ConvertRequest(
+      inputPath: inputPath,
+      outputPath: outputPath ?? this.outputPath,
+      outputFormat: outputFormat,
+      sampleRate: sampleRate,
+      channels: channels,
+      bitRate: bitRate,
+      bitRateMode: bitRateMode,
+      aacEncoder: aacEncoder,
+      allowFallbackToFfmpeg: allowFallbackToFfmpeg,
+      extraOptions: extraOptions,
+      customArgs: customArgs,
+      useSystemEncoder: useSystemEncoder,
+    );
+  }
+
+  /// 构造「输出到某目录」的请求，只做纯路径拼接。
+  ///
+  /// 这里不做任何平台判断、不分配临时目录、不探测重名——临时中转由
+  /// `ScopedFileAccess.withWritableFile` 决定，重名由调用方通过
+  /// `_resolveUniqueScopedOutputPath` 处理。
   factory ConvertRequest.forOutputDirectory({
     required String inputPath,
     required String outputDirectory,
@@ -118,21 +142,10 @@ class ConvertRequest {
     bool overwrite = false,
   }) {
     final baseName = p.basenameWithoutExtension(inputPath);
-    final isAppPrivateDirectory =
-        Platform.isAndroid &&
-        AudioConverter.isAppPrivateAndroidDirectory(outputDirectory);
-    final outputPath = (Platform.isAndroid && !isAppPrivateDirectory)
-        ? p.join(
-            Directory.systemTemp.path,
-            'audio_converter',
-            '${baseName}_${DateTime.now().microsecondsSinceEpoch}.${outputFormat.value}',
-          )
-        : _generateUniqueOutputPath(
-            inputPath: inputPath,
-            outputDirectory: outputDirectory,
-            outputFormat: outputFormat,
-            ensureUnique: !overwrite,
-          );
+    final outputPath = p.join(
+      outputDirectory.trim(),
+      '$baseName.${outputFormat.value}',
+    );
 
     return ConvertRequest(
       inputPath: inputPath,
@@ -362,19 +375,6 @@ class AudioConverter {
   static const MethodChannel _androidConverterChannel = MethodChannel(
     'my_exoplayer',
   );
-
-  static bool isAppPrivateAndroidDirectory(String outputDirectory) {
-    return ScopedFileAccess.isAppPrivatePath(outputDirectory) ||
-        outputDirectory.contains('app.vynody.player') ||
-        outputDirectory.contains('com.example');
-  }
-
-  static bool _shouldCommitToAndroidScopedDirectory(String outputDirectory) {
-    final trimmed = outputDirectory.trim();
-    return Platform.isAndroid &&
-        trimmed.isNotEmpty &&
-        !isAppPrivateAndroidDirectory(trimmed);
-  }
 
   bool get _isApplePlatform =>
       _isAppleOverride ?? (Platform.isIOS || Platform.isMacOS);
@@ -718,60 +718,55 @@ class AudioConverter {
     AudioConverterProgressCallback? onProgress,
     bool overwrite = false,
   }) async {
-    ConvertRequest buildRequest() => ConvertRequest.forOutputDirectory(
+    ConvertRequest buildRequest(String targetPath) =>
+        ConvertRequest.forOutputDirectory(
+          inputPath: inputPath,
+          outputDirectory: outputDirectory,
+          outputFormat: outputFormat,
+          sampleRate: sampleRate,
+          channels: channels,
+          bitRate: bitRate,
+          bitRateMode: bitRateMode,
+          aacEncoder: aacEncoder,
+          allowFallbackToFfmpeg: allowFallbackToFfmpeg,
+          extraOptions: extraOptions,
+          customArgs: customArgs,
+          useSystemEncoder: useSystemEncoder,
+          overwrite: overwrite,
+        ).copyWith(outputPath: targetPath);
+
+    // 重名探测走插件（SAF 下 File.existsSync 会误判），在写租约之外完成。
+    final targetPath = await _resolveUniqueScopedOutputPath(
       inputPath: inputPath,
       outputDirectory: outputDirectory,
       outputFormat: outputFormat,
-      sampleRate: sampleRate,
-      channels: channels,
-      bitRate: bitRate,
-      bitRateMode: bitRateMode,
-      aacEncoder: aacEncoder,
-      allowFallbackToFfmpeg: allowFallbackToFfmpeg,
-      extraOptions: extraOptions,
-      customArgs: customArgs,
-      useSystemEncoder: useSystemEncoder,
       overwrite: overwrite,
     );
 
-    if (_shouldCommitToAndroidScopedDirectory(outputDirectory)) {
-      final request = buildRequest();
-      await Directory(p.dirname(request.outputPath)).create(recursive: true);
-      final result = await convertFile(request, onProgress: onProgress);
-      return _finalizeAndroidTempResult(
-        result: result,
-        inputPath: inputPath,
-        outputDirectory: outputDirectory,
-        outputFormat: outputFormat,
-        overwrite: overwrite,
-        copyMetadata: false,
-      );
-    }
-
-    if (!_isApplePlatform) {
-      return convertFile(buildRequest(), onProgress: onProgress);
-    }
-
-    final scopedOutputDirectory = outputDirectory.trim();
-    if (scopedOutputDirectory.isEmpty) {
-      return ScopedFileAccess.withReadAccess(
-        inputPath,
-        (_) => convertFile(buildRequest(), onProgress: onProgress),
-      );
-    }
-
-    // 先持有输出目录安全作用域，再构造输出路径（避免重名 existsSync 探测在无权限时误判）。
-    final outputLease = await ScopedFileAccess.hold(
-      scopedOutputDirectory,
-      holder: ScopedAccessHolder.converter,
-    );
     try {
-      return await ScopedFileAccess.withReadAccess(
-        inputPath,
-        (_) => convertFile(buildRequest(), onProgress: onProgress),
+      return await ScopedFileAccess.withWritableFile<ConvertResult>(
+        targetPath,
+        (writablePath) async {
+          final result = await ScopedFileAccess.withReadAccess(
+            inputPath,
+            (_) => convertFile(
+              buildRequest(writablePath),
+              onProgress: onProgress,
+            ),
+          );
+          if (!result.success) return result;
+          // 目标路径是逻辑路径，不是插件分配的 staging 路径。
+          return result.copyWith(outputPath: targetPath);
+        },
+        overwrite: overwrite,
       );
-    } finally {
-      await outputLease.release();
+    } catch (error) {
+      return ConvertResult(
+        success: false,
+        outputPath: null,
+        errorCode: 'scoped_save_failed',
+        errorMessage: 'Export failed: $error',
+      );
     }
   }
 
@@ -794,24 +789,6 @@ class AudioConverter {
     AudioCoreController? audioCoreController,
     bool overwrite = false,
   }) async {
-    List<ConvertRequest> buildRequests() => inputPaths.map((inputPath) {
-      return ConvertRequest.forOutputDirectory(
-        inputPath: inputPath,
-        outputDirectory: outputDirectory,
-        outputFormat: outputFormat,
-        sampleRate: sampleRate,
-        channels: channels,
-        bitRate: bitRate,
-        bitRateMode: bitRateMode,
-        aacEncoder: aacEncoder,
-        allowFallbackToFfmpeg: allowFallbackToFfmpeg,
-        extraOptions: extraOptions,
-        customArgs: customArgs,
-        useSystemEncoder: useSystemEncoder,
-        overwrite: overwrite,
-      );
-    }).toList();
-
     String? sourceForIndex(int index) {
       if (metadataSourcePaths != null && metadataSourcePaths.length > index) {
         final candidate = metadataSourcePaths[index].trim();
@@ -823,134 +800,87 @@ class AudioConverter {
       return null;
     }
 
-    Future<void> copyAllMetadata(
-      List<ConvertRequest> requests,
-      List<ConvertResult> results,
-    ) async {
-      if (!copyMetadata) return;
-      for (var index = 0; index < results.length; index++) {
-        final result = results[index];
-        final metadataPath = sourceForIndex(index);
-
-        if (result.success && metadataPath != null) {
-          final targetPath = result.outputPath ?? requests[index].outputPath;
-          await _copyMetadataInternal(
-            sourcePath: metadataPath,
-            targetPath: targetPath,
-            controller: audioCoreController,
-          );
-        }
-      }
+    AudioConverterProgressCallback? progressFor(int index) {
+      if (onProgress == null) return null;
+      return (progress) {
+        onProgress(
+          ConversionProgress(
+            completedFiles: index,
+            totalFiles: inputPaths.length,
+            currentFilePath: progress.currentFilePath,
+            currentFileProgress: progress.currentFileProgress,
+            currentPosition: progress.currentPosition,
+            totalDuration: progress.totalDuration,
+            message: progress.message,
+          ),
+        );
+      };
     }
 
-    if (_shouldCommitToAndroidScopedDirectory(outputDirectory)) {
-      final requests = buildRequests();
-      final results = <ConvertResult>[];
-      for (var index = 0; index < requests.length; index++) {
-        final request = requests[index];
-        await Directory(p.dirname(request.outputPath)).create(recursive: true);
-        final rawResult = await convertFile(
-          request,
-          onProgress: onProgress == null
-              ? null
-              : (progress) {
-                  onProgress(
-                    ConversionProgress(
-                      completedFiles: index,
-                      totalFiles: requests.length,
-                      currentFilePath: progress.currentFilePath,
-                      currentFileProgress: progress.currentFileProgress,
-                      currentPosition: progress.currentPosition,
-                      totalDuration: progress.totalDuration,
-                      message: progress.message,
-                    ),
-                  );
-                },
-        );
-        final committed = await _finalizeAndroidTempResult(
-          result: rawResult,
-          inputPath: inputPaths[index],
+    final results = <ConvertResult>[];
+    await ScopedFileAccess.withReadAccessMany(inputPaths, (_) async {
+      for (var index = 0; index < inputPaths.length; index++) {
+        final inputPath = inputPaths[index];
+        // 重名探测走插件：SAF 下 File.existsSync 会误判。
+        final targetPath = await _resolveUniqueScopedOutputPath(
+          inputPath: inputPath,
           outputDirectory: outputDirectory,
           outputFormat: outputFormat,
           overwrite: overwrite,
-          copyMetadata: copyMetadata,
-          metadataSourcePath: sourceForIndex(index),
-          controller: audioCoreController,
         );
-        results.add(committed);
-      }
-      return results;
-    }
+        try {
+          results.add(
+            await ScopedFileAccess.withWritableFile<ConvertResult>(
+              targetPath,
+              (writablePath) async {
+                final request = ConvertRequest.forOutputDirectory(
+                  inputPath: inputPath,
+                  outputDirectory: outputDirectory,
+                  outputFormat: outputFormat,
+                  sampleRate: sampleRate,
+                  channels: channels,
+                  bitRate: bitRate,
+                  bitRateMode: bitRateMode,
+                  aacEncoder: aacEncoder,
+                  allowFallbackToFfmpeg: allowFallbackToFfmpeg,
+                  extraOptions: extraOptions,
+                  customArgs: customArgs,
+                  useSystemEncoder: useSystemEncoder,
+                ).copyWith(outputPath: writablePath);
 
-    final scopedOutputDirectory = outputDirectory.trim();
-    Future<List<ConvertResult>> runUnderInputScope() =>
-        ScopedFileAccess.withReadAccessMany(inputPaths, (_) async {
-          final requests = buildRequests();
-          final results = await convertFiles(
-            requests,
-            onProgress: onProgress,
+                final rawResult = await convertFile(
+                  request,
+                  onProgress: progressFor(index),
+                );
+                if (!rawResult.success) return rawResult;
+
+                // 标签必须在 commit 之前写到 staging 文件：SAF URI 写不进 TagLib。
+                final metadataPath = sourceForIndex(index);
+                if (copyMetadata && metadataPath != null) {
+                  await _copyMetadataInternal(
+                    sourcePath: metadataPath,
+                    targetPath: writablePath,
+                    controller: audioCoreController,
+                  );
+                }
+                return rawResult.copyWith(outputPath: targetPath);
+              },
+              overwrite: overwrite,
+            ),
           );
-          // 元数据复制仍在输入读租约与输出目录租约有效期内执行，避免释放后写标签触发 EPERM。
-          await copyAllMetadata(requests, results);
-          return results;
-        });
-
-    if (scopedOutputDirectory.isEmpty) {
-      return runUnderInputScope();
-    }
-
-    final outputLease = await ScopedFileAccess.hold(
-      scopedOutputDirectory,
-      holder: ScopedAccessHolder.converter,
-    );
-    try {
-      return await runUnderInputScope();
-    } finally {
-      await outputLease.release();
-    }
-  }
-
-  Future<ConvertResult> _finalizeAndroidTempResult({
-    required ConvertResult result,
-    required String inputPath,
-    required String outputDirectory,
-    required AudioFormat outputFormat,
-    required bool overwrite,
-    required bool copyMetadata,
-    String? metadataSourcePath,
-    AudioCoreController? controller,
-  }) async {
-    if (!result.success || result.outputPath == null) {
-      return result;
-    }
-    final tempPath = result.outputPath!;
-    if (copyMetadata) {
-      await _copyMetadataInternal(
-        sourcePath: metadataSourcePath ?? inputPath,
-        targetPath: tempPath,
-        controller: controller,
-      );
-    }
-    final targetPath = await _resolveUniqueScopedOutputPath(
-      inputPath: inputPath,
-      outputDirectory: outputDirectory,
-      outputFormat: outputFormat,
-      overwrite: overwrite,
-    );
-    try {
-      await ScopedFileAccess.commitTempFile(
-        tempPath,
-        targetPath,
-        overwrite: overwrite,
-      );
-      return result.copyWith(outputPath: targetPath);
-    } catch (error) {
-      return result.copyWith(
-        success: false,
-        errorCode: 'android_saf_save_failed',
-        errorMessage: 'Android export failed: $error',
-      );
-    }
+        } catch (error) {
+          results.add(
+            ConvertResult(
+              success: false,
+              outputPath: null,
+              errorCode: 'scoped_save_failed',
+              errorMessage: 'Export failed: $error',
+            ),
+          );
+        }
+      }
+    });
+    return results;
   }
 
   Future<String> _resolveUniqueScopedOutputPath({
@@ -1104,6 +1034,12 @@ class AudioConverter {
   }
 }
 
+/// 同步预测输出路径，供 UI 预览使用。
+///
+/// 限制：`File.existsSync` 在 Android SAF 授权目录下会返回 false（假阴性），
+/// 因此 SAF 场景下这里可能返回「首选路径」而实际落盘被加了 `(1)` 后缀。
+/// 真实的输出路径以 [ConvertResult.outputPath] 为准，不要用这里的预测值做
+/// 文件操作。彻底修复方式见 `doc/scoped_file_access_remaining_work.md` P0-3。
 String _generateUniqueOutputPath({
   required String inputPath,
   required String outputDirectory,

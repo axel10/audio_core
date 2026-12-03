@@ -6,7 +6,7 @@ import 'package:audio_core/src/audio_engine/audio_engine_interface.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
-class MockAudioEngine implements AudioEngine {
+class MockAudioEngine with FileWriteLeaseSupport implements AudioEngine {
   final StreamController<AudioStatus> _statusController =
       StreamController<AudioStatus>.broadcast();
 

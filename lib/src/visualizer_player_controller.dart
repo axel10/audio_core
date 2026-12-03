@@ -1671,12 +1671,7 @@ class AudioCoreController extends ChangeNotifier
     final needsSync =
         managePlaybackSync && _needsMetadataWriteSyncForPath(path);
 
-    try {
-      if (needsSync) {
-        await _engine.prepareForFileWrite();
-        await Future.delayed(const Duration(milliseconds: 200));
-      }
-
+    Future<void> writeBody() async {
       if (clearBeforeWrite && !Platform.isAndroid) {
         await _engine.removeAllTags(path: path);
       }
@@ -1692,9 +1687,17 @@ class AudioCoreController extends ChangeNotifier
       if (!success) {
         throw StateError('Metadata update failed.');
       }
+    }
 
+    try {
       if (needsSync) {
-        await _engine.finishFileWrite();
+        // 写锁与租约的申请/释放由引擎统一配对，异常路径也会释放。
+        await _engine.withFileWriteLease(() async {
+          await Future.delayed(const Duration(milliseconds: 200));
+          await writeBody();
+        });
+      } else {
+        await writeBody();
       }
 
       notifyListeners();
@@ -1710,10 +1713,6 @@ class AudioCoreController extends ChangeNotifier
 
       debugPrint('[AudioCore][Metadata] updateMetadata failed: $errorText');
       player.setError('Metadata update failed: $errorText');
-
-      if (needsSync) {
-        await _engine.finishFileWrite().catchError((_) {});
-      }
       return false;
     }
   }
@@ -1829,6 +1828,9 @@ class AudioCoreController extends ChangeNotifier
       return _needsMetadataWriteSyncForPath(request.path);
     });
 
+    // 批量流程用手工 prepare/finally 而非 withFileWriteLease：try 内有多条提前
+    // return 分支，closure 化会让 finalResults 的共享可变状态更难读。下面的
+    // finally 已保证释放，与 withFileWriteLease 等价。
     var preparedForWrite = false;
     try {
       if (needsSync) {
@@ -1967,6 +1969,9 @@ class AudioCoreController extends ChangeNotifier
       return _needsMetadataWriteSyncForPath(request.targetPath.trim());
     });
 
+    // 批量流程用手工 prepare/finally 而非 withFileWriteLease：try 内有多条提前
+    // return 分支，closure 化会让 finalResults 的共享可变状态更难读。下面的
+    // finally 已保证释放，与 withFileWriteLease 等价。
     var preparedForWrite = false;
     try {
       if (needsSync) {

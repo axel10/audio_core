@@ -13,7 +13,8 @@ import 'audio_engine_interface.dart';
 import 'flutter_taglib_metadata_bridge.dart';
 import 'track_artwork_support.dart';
 
-class AndroidAudioEngine with TrackArtworkSupport implements AudioEngine {
+class AndroidAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
+    implements AudioEngine {
   static const MethodChannel _channel = MethodChannel('my_exoplayer');
   static const EventChannel _fftChannel = EventChannel('my_exoplayer/fft');
 
