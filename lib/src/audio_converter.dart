@@ -382,7 +382,7 @@ class AudioConverter {
   static const _appleTranscodeWavPrefix = 'audio_core_transcode_apple_';
 
   Future<void> _cleanupStaleAppleTranscodeWavs(String tempDir) async {
-    final directory = Directory(tempDir);
+    final directory = Directory(tempDir); // scoped_file_access: allow-private-io
     if (!await directory.exists()) {
       return;
     }
@@ -642,7 +642,7 @@ class AudioConverter {
       } finally {
         try {
           if (wavPath != null) {
-            final file = File(wavPath);
+            final file = File(wavPath); // scoped_file_access: allow-private-io
             if (await file.exists()) {
               await file.delete();
             }

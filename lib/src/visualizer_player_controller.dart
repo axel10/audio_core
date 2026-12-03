@@ -849,7 +849,7 @@ class AudioCoreController extends ChangeNotifier
       final key = _normalizeLocalPathKey(normalizedPath);
       if (key == null || !seenKeys.add(key)) continue;
 
-      final file = File(normalizedPath);
+      final file = File(normalizedPath); // scoped_file_access: allow-private-io
       if (!file.existsSync()) continue;
 
       tracks.add(
@@ -969,7 +969,7 @@ class AudioCoreController extends ChangeNotifier
     if (trimmed.contains('://')) {
       return trimmed;
     }
-    return File(trimmed).absolute.path;
+    return File(trimmed).absolute.path; // scoped_file_access: allow-private-io
   }
 
   String? _normalizeLocalPathKey(String path) {
@@ -987,7 +987,7 @@ class AudioCoreController extends ChangeNotifier
       }
       return path;
     }
-    final uri = File(path).uri;
+    final uri = File(path).uri; // scoped_file_access: allow-private-io
     if (uri.pathSegments.isNotEmpty) {
       return uri.pathSegments.last;
     }
@@ -1657,29 +1657,31 @@ class AudioCoreController extends ChangeNotifier
   }
 
   Future<bool> _isFileOccupied(String filePath) async {
-    try {
-      final file = File(filePath);
-      if (!await file.exists()) {
+    return ScopedFileAccess.withWriteAccess(<String>[filePath], () async {
+      try {
+        final file = File(filePath); // scoped_file_access: allow-private-io
+        if (!await file.exists()) {
+          return false;
+        }
+        final access = await file.open(mode: FileMode.append);
+        await access.close();
         return false;
-      }
-      final access = await file.open(mode: FileMode.append);
-      await access.close();
-      return false;
-    } catch (e) {
-      if (e is FileSystemException) {
-        final code = e.osError?.errorCode;
-        if (Platform.isWindows) {
-          if (code == 32 || code == 33) {
-            return true;
-          }
-        } else {
-          if (code == 11 || code == 26 || code == 32 || code == 33) {
-            return true;
+      } catch (e) {
+        if (e is FileSystemException) {
+          final code = e.osError?.errorCode;
+          if (Platform.isWindows) {
+            if (code == 32 || code == 33) {
+              return true;
+            }
+          } else {
+            if (code == 11 || code == 26 || code == 32 || code == 33) {
+              return true;
+            }
           }
         }
+        return false;
       }
-      return false;
-    }
+    });
   }
 
   Future<bool> _updateMetadataAtPath({
@@ -1700,8 +1702,7 @@ class AudioCoreController extends ChangeNotifier
     }
 
     // 占用检测需要给原生一个真实路径；content:// 没有，跳过即可。
-    final file = isContentUri ? null : File(path);
-    if (file != null && await _isFileOccupied(path)) {
+    if (!isContentUri && await _isFileOccupied(path)) {
       taglib.TagLibFile.lastError = 'file_occupied';
       debugPrint('[AudioCore][Metadata] File occupied by another app: $path');
       return false;
@@ -1844,10 +1845,8 @@ class AudioCoreController extends ChangeNotifier
     for (var i = 0; i < normalizedRequests.length; i++) {
       final request = normalizedRequests[i];
       final origIndex = normalizedIndexes[i];
-      final file = request.path.startsWith('content://')
-          ? null
-          : File(request.path);
-      if (file != null && await _isFileOccupied(request.path)) {
+      if (!request.path.startsWith('content://') &&
+          await _isFileOccupied(request.path)) {
         taglib.TagLibFile.lastError = 'file_occupied';
         debugPrint(
           '[AudioCore][Metadata] File occupied by another app: ${request.path}',
@@ -1985,10 +1984,8 @@ class AudioCoreController extends ChangeNotifier
     for (var i = 0; i < requests.length; i++) {
       final request = requests[i];
       final targetPath = request.targetPath.trim();
-      final file = targetPath.startsWith('content://')
-          ? null
-          : File(targetPath);
-      if (file != null && await _isFileOccupied(targetPath)) {
+      if (!targetPath.startsWith('content://') &&
+          await _isFileOccupied(targetPath)) {
         taglib.TagLibFile.lastError = 'file_occupied';
         debugPrint(
           '[AudioCore][Metadata] Target file occupied by another app: $targetPath',

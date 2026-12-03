@@ -42,67 +42,75 @@ Future<TrackMetadata?> readTrackMetadataWithFlutterTaglib(
   }
 
   for (final candidate in _metadataPathCandidates(path, fallbackMediaUri)) {
-    final file = await taglib.TagLibFile.openAsync(candidate);
-    if (file == null) {
-      continue;
-    }
+    final result = await ScopedFileAccess.withReadAccess<TrackMetadata?>(
+      candidate,
+      (readableCandidate) async {
+        final file = await taglib.TagLibFile.openAsync(readableCandidate);
+        if (file == null) {
+          return null;
+        }
 
-    try {
-      final properties = file.properties;
-      final pictures = getImage ? file.pictures : const <taglib.Picture>[];
+        try {
+          final properties = file.properties;
+          final pictures = getImage ? file.pictures : const <taglib.Picture>[];
 
-      final date = _firstString(properties, taglib.TagProperties.date);
-      final year = _readYear(properties, date);
-      final trackNumber = _readTrackNumber(properties);
-      final trackTotal = _readInt(properties, taglib.TagProperties.trackTotal);
-      final discNumber = _readInt(properties, taglib.TagProperties.discNumber);
-      final duration = file.duration;
-      final raw = <String, Object?>{
-        ...properties,
-        'hasCover': file.hasCover,
-        if (file.coverMimeType != null) 'coverMimeType': file.coverMimeType,
-        'durationMs': duration.inMilliseconds,
-      };
+          final date = _firstString(properties, taglib.TagProperties.date);
+          final year = _readYear(properties, date);
+          final trackNumber = _readTrackNumber(properties);
+          final trackTotal = _readInt(properties, taglib.TagProperties.trackTotal);
+          final discNumber = _readInt(properties, taglib.TagProperties.discNumber);
+          final duration = file.duration;
+          final raw = <String, Object?>{
+            ...properties,
+            'hasCover': file.hasCover,
+            if (file.coverMimeType != null) 'coverMimeType': file.coverMimeType,
+            'durationMs': duration.inMilliseconds,
+          };
 
-      return TrackMetadata(
-        title: _stringOrNull(file.title),
-        artist: _stringOrNull(file.artist),
-        album: _stringOrNull(file.album),
-        albumArtist: _firstString(properties, taglib.TagProperties.albumArtist),
-        trackNumber: trackNumber,
-        trackTotal: trackTotal,
-        discNumber: discNumber,
-        date: date,
-        year: year,
-        duration: duration,
-        comment:
-            _stringOrNull(file.comment) ??
-            _firstString(properties, taglib.TagProperties.comment),
-        lyrics: _firstString(properties, taglib.TagProperties.lyrics),
-        composer: _firstString(properties, taglib.TagProperties.composer),
-        lyricist: _firstString(properties, 'LYRICIST'),
-        performer: _firstString(properties, taglib.TagProperties.performer),
-        conductor: _firstString(properties, taglib.TagProperties.conductor),
-        remixer: _firstString(properties, taglib.TagProperties.remixer),
-        metadataType: _metadataTypeFlutterTaglib,
-        error: null,
-        raw: raw,
-        genres: List<String>.from(
-          properties[taglib.TagProperties.genre] ?? const <String>[],
-        ),
-        pictures: pictures
-            .map(
-              (picture) => rust.TrackPicture(
-                bytes: picture.bytes,
-                mimeType: picture.mimeType,
-                pictureType: picture.pictureType,
-                description: picture.description,
-              ),
-            )
-            .toList(growable: false),
-      );
-    } finally {
-      file.close();
+          return TrackMetadata(
+            title: _stringOrNull(file.title),
+            artist: _stringOrNull(file.artist),
+            album: _stringOrNull(file.album),
+            albumArtist: _firstString(properties, taglib.TagProperties.albumArtist),
+            trackNumber: trackNumber,
+            trackTotal: trackTotal,
+            discNumber: discNumber,
+            date: date,
+            year: year,
+            duration: duration,
+            comment:
+                _stringOrNull(file.comment) ??
+                _firstString(properties, taglib.TagProperties.comment),
+            lyrics: _firstString(properties, taglib.TagProperties.lyrics),
+            composer: _firstString(properties, taglib.TagProperties.composer),
+            lyricist: _firstString(properties, 'LYRICIST'),
+            performer: _firstString(properties, taglib.TagProperties.performer),
+            conductor: _firstString(properties, taglib.TagProperties.conductor),
+            remixer: _firstString(properties, taglib.TagProperties.remixer),
+            metadataType: _metadataTypeFlutterTaglib,
+            error: null,
+            raw: raw,
+            genres: List<String>.from(
+              properties[taglib.TagProperties.genre] ?? const <String>[],
+            ),
+            pictures: pictures
+                .map(
+                  (picture) => rust.TrackPicture(
+                    bytes: picture.bytes,
+                    mimeType: picture.mimeType,
+                    pictureType: picture.pictureType,
+                    description: picture.description,
+                  ),
+                )
+                .toList(growable: false),
+          );
+        } finally {
+          file.close();
+        }
+      },
+    );
+    if (result != null) {
+      return result;
     }
   }
 
@@ -127,113 +135,122 @@ Future<bool> updateTrackMetadataWithFlutterTaglib({
   String? lastFailureReason;
 
   for (final candidate in _metadataPathCandidates(path, fallbackMediaUri)) {
-    final file = await taglib.TagLibFile.openAsync(
-      candidate,
-      writeAccess: true,
+    final saved = await ScopedFileAccess.withWriteAccess<bool>(
+      <String>[candidate],
+      () async {
+        final file = await taglib.TagLibFile.openAsync(
+          candidate,
+          writeAccess: true,
+        );
+        if (file == null) {
+          lastFailureReason = taglib.TagLibFile.lastError ?? 'Failed to open file $candidate';
+          return false;
+        }
+
+        try {
+          final clearBeforeWrite = metadata['clearBeforeWrite'] as bool? ?? false;
+          final merged = <String, List<String>>{};
+          if (!clearBeforeWrite) {
+            merged.addAll(file.properties);
+          }
+
+          _putSingle(merged, taglib.TagProperties.title, metadata['title']);
+          _putSingle(merged, taglib.TagProperties.artist, metadata['artist']);
+          _putSingle(merged, taglib.TagProperties.album, metadata['album']);
+          _putSingle(
+            merged,
+            taglib.TagProperties.albumArtist,
+            metadata['albumArtist'],
+          );
+
+          if (metadata.containsKey('trackNumber')) {
+            final trackNumber = _asInt(metadata['trackNumber']);
+            if (trackNumber != null) {
+              merged[taglib.TagProperties.trackNumber] = <String>[
+                trackNumber.toString(),
+              ];
+            } else {
+              merged.remove(taglib.TagProperties.trackNumber);
+            }
+          }
+          if (metadata.containsKey('trackTotal')) {
+            final trackTotal = _asInt(metadata['trackTotal']);
+            if (trackTotal != null) {
+              merged[taglib.TagProperties.trackTotal] = <String>[
+                trackTotal.toString(),
+              ];
+            }
+          }
+          if (metadata.containsKey('discNumber')) {
+            final discNumber = _asInt(metadata['discNumber']);
+            if (discNumber != null) {
+              merged[taglib.TagProperties.discNumber] = <String>[
+                discNumber.toString(),
+              ];
+            }
+          }
+
+          final date = _stringOrNull(metadata['date']);
+          final year = _asInt(metadata['year']);
+          if (metadata.containsKey('year') && year == null) {
+            // Explicit clear: drop both YEAR and DATE so no stale release info stays.
+            merged.remove(taglib.TagProperties.year);
+            merged.remove(taglib.TagProperties.date);
+          } else {
+            _applyDateAndYearProperties(
+              merged,
+              date: date,
+              year: year,
+              clearBeforeWrite: clearBeforeWrite,
+            );
+          }
+
+          _putSingle(merged, taglib.TagProperties.comment, metadata['comment']);
+          _putSingle(merged, taglib.TagProperties.lyrics, metadata['lyrics']);
+          _putSingle(merged, taglib.TagProperties.composer, metadata['composer']);
+          _putSingle(merged, 'LYRICIST', metadata['lyricist']);
+          _putSingle(merged, taglib.TagProperties.performer, metadata['performer']);
+          _putSingle(merged, taglib.TagProperties.conductor, metadata['conductor']);
+          _putSingle(merged, taglib.TagProperties.remixer, metadata['remixer']);
+
+          if (metadata.containsKey('genres')) {
+            final genres = _asStringList(metadata['genres']);
+            if (genres.isEmpty) {
+              merged.remove(taglib.TagProperties.genre);
+            } else {
+              merged[taglib.TagProperties.genre] = genres;
+            }
+          }
+
+          final unsupported = file.setProperties(merged);
+          if (unsupported.isNotEmpty) {
+            debugPrint(
+              '[flutter_taglib] unsupported properties while writing $candidate: '
+              '${unsupported.keys.toList(growable: false)}',
+            );
+          }
+
+          if (metadata.containsKey('pictures')) {
+            if (!file.setPictures(pictures)) {
+              lastFailureReason = 'Failed to write pictures (setPictures returned false)';
+              taglib.TagLibFile.lastError = lastFailureReason;
+              return false;
+            }
+          }
+
+          if (file.save()) {
+            return true;
+          } else {
+            lastFailureReason = taglib.TagLibFile.lastError ?? 'Native file save failed';
+            return false;
+          }
+        } finally {
+          file.close();
+        }
+      },
     );
-    if (file == null) {
-      lastFailureReason = taglib.TagLibFile.lastError ?? 'Failed to open file $candidate';
-      continue;
-    }
-
-    try {
-      final clearBeforeWrite = metadata['clearBeforeWrite'] as bool? ?? false;
-      final merged = <String, List<String>>{};
-      if (!clearBeforeWrite) {
-        merged.addAll(file.properties);
-      }
-
-      _putSingle(merged, taglib.TagProperties.title, metadata['title']);
-      _putSingle(merged, taglib.TagProperties.artist, metadata['artist']);
-      _putSingle(merged, taglib.TagProperties.album, metadata['album']);
-      _putSingle(
-        merged,
-        taglib.TagProperties.albumArtist,
-        metadata['albumArtist'],
-      );
-
-      if (metadata.containsKey('trackNumber')) {
-        final trackNumber = _asInt(metadata['trackNumber']);
-        if (trackNumber != null) {
-          merged[taglib.TagProperties.trackNumber] = <String>[
-            trackNumber.toString(),
-          ];
-        } else {
-          merged.remove(taglib.TagProperties.trackNumber);
-        }
-      }
-      if (metadata.containsKey('trackTotal')) {
-        final trackTotal = _asInt(metadata['trackTotal']);
-        if (trackTotal != null) {
-          merged[taglib.TagProperties.trackTotal] = <String>[
-            trackTotal.toString(),
-          ];
-        }
-      }
-      if (metadata.containsKey('discNumber')) {
-        final discNumber = _asInt(metadata['discNumber']);
-        if (discNumber != null) {
-          merged[taglib.TagProperties.discNumber] = <String>[
-            discNumber.toString(),
-          ];
-        }
-      }
-
-      final date = _stringOrNull(metadata['date']);
-      final year = _asInt(metadata['year']);
-      if (metadata.containsKey('year') && year == null) {
-        // Explicit clear: drop both YEAR and DATE so no stale release info stays.
-        merged.remove(taglib.TagProperties.year);
-        merged.remove(taglib.TagProperties.date);
-      } else {
-        _applyDateAndYearProperties(
-          merged,
-          date: date,
-          year: year,
-          clearBeforeWrite: clearBeforeWrite,
-        );
-      }
-
-      _putSingle(merged, taglib.TagProperties.comment, metadata['comment']);
-      _putSingle(merged, taglib.TagProperties.lyrics, metadata['lyrics']);
-      _putSingle(merged, taglib.TagProperties.composer, metadata['composer']);
-      _putSingle(merged, 'LYRICIST', metadata['lyricist']);
-      _putSingle(merged, taglib.TagProperties.performer, metadata['performer']);
-      _putSingle(merged, taglib.TagProperties.conductor, metadata['conductor']);
-      _putSingle(merged, taglib.TagProperties.remixer, metadata['remixer']);
-
-      if (metadata.containsKey('genres')) {
-        final genres = _asStringList(metadata['genres']);
-        if (genres.isEmpty) {
-          merged.remove(taglib.TagProperties.genre);
-        } else {
-          merged[taglib.TagProperties.genre] = genres;
-        }
-      }
-
-      final unsupported = file.setProperties(merged);
-      if (unsupported.isNotEmpty) {
-        debugPrint(
-          '[flutter_taglib] unsupported properties while writing $candidate: '
-          '${unsupported.keys.toList(growable: false)}',
-        );
-      }
-
-      if (metadata.containsKey('pictures')) {
-        if (!file.setPictures(pictures)) {
-          lastFailureReason = 'Failed to write pictures (setPictures returned false)';
-          taglib.TagLibFile.lastError = lastFailureReason;
-          continue;
-        }
-      }
-
-      if (file.save()) {
-        return true;
-      } else {
-        lastFailureReason = taglib.TagLibFile.lastError ?? 'Native file save failed';
-      }
-    } finally {
-      file.close();
+    if (saved) {
+      return true;
     }
   }
 
@@ -341,22 +358,28 @@ Future<bool> removeAllTagsWithFlutterTaglib(
   }
 
   for (final candidate in _metadataPathCandidates(path, fallbackMediaUri)) {
-    final file = await taglib.TagLibFile.openAsync(
-      candidate,
-      writeAccess: true,
-    );
-    if (file == null) {
-      continue;
-    }
+    final removed = await ScopedFileAccess.withWriteAccess<bool>(
+      <String>[candidate],
+      () async {
+        final file = await taglib.TagLibFile.openAsync(
+          candidate,
+          writeAccess: true,
+        );
+        if (file == null) {
+          return false;
+        }
 
-    try {
-      file.setProperties(const <String, List<String>>{});
-      file.setCover(data: null);
-      if (file.save()) {
-        return true;
-      }
-    } finally {
-      file.close();
+        try {
+          file.setProperties(const <String, List<String>>{});
+          file.setCover(data: null);
+          return file.save();
+        } finally {
+          file.close();
+        }
+      },
+    );
+    if (removed) {
+      return true;
     }
   }
 
@@ -530,118 +553,126 @@ Future<AudioDetails> getAudioDetailsWithFlutterTaglib({
 
   String? lastFailureReason;
   for (final candidate in _metadataPathCandidates(path, fallbackMediaUri)) {
-    final file = await taglib.TagLibFile.openAsync(candidate);
-    if (file == null) {
-      lastFailureReason = taglib.TagLibFile.lastError ?? 'Failed to open file $candidate';
-      continue;
-    }
-
-    try {
-      final info = file.audioInfo;
-      final fileSize = (await ScopedFileAccess.stat(candidate))?.size ?? 0;
-
-      final detectedFormat = (file.format ?? info.format)?.trim().toLowerCase();
-      String formatName = '';
-      String codecName = '';
-
-      if (detectedFormat != null &&
-          detectedFormat.isNotEmpty &&
-          detectedFormat != 'cache' &&
-          detectedFormat != 'tmp') {
-        if (detectedFormat == 'mpeg' ||
-            detectedFormat == 'mp3' ||
-            detectedFormat == 'mp1' ||
-            detectedFormat == 'mp2') {
-          formatName = 'mp3';
-          codecName = 'mp3';
-        } else if (detectedFormat == 'flac' || detectedFormat == 'oggflac') {
-          formatName = 'flac';
-          codecName = 'flac';
-        } else if (detectedFormat == 'aac') {
-          formatName = 'm4a';
-          codecName = 'aac';
-        } else if (detectedFormat == 'alac') {
-          formatName = 'm4a';
-          codecName = 'alac';
-        } else if (detectedFormat == 'mp4') {
-          formatName = 'm4a';
-          codecName = 'aac';
-        } else if (detectedFormat == 'vorbis' || detectedFormat == 'ogg') {
-          formatName = 'ogg';
-          codecName = 'vorbis';
-        } else if (detectedFormat == 'opus') {
-          formatName = 'opus';
-          codecName = 'opus';
-        } else if (detectedFormat == 'wav') {
-          formatName = 'wav';
-          codecName = 'pcm';
-        } else if (detectedFormat == 'aiff') {
-          formatName = 'aiff';
-          codecName = 'pcm';
-        } else if (detectedFormat == 'ape') {
-          formatName = 'ape';
-          codecName = 'ape';
-        } else if (detectedFormat == 'wma') {
-          formatName = 'wma';
-          codecName = 'wma';
-        } else if (detectedFormat == 'wavpack') {
-          formatName = 'wv';
-          codecName = 'wavpack';
-        } else if (detectedFormat == 'mpc') {
-          formatName = 'mpc';
-          codecName = 'musepack';
-        } else if (detectedFormat == 'tta') {
-          formatName = 'tta';
-          codecName = 'tta';
-        } else if (detectedFormat == 'dsf' || detectedFormat == 'dff') {
-          formatName = detectedFormat;
-          codecName = 'dsd';
-        } else {
-          formatName = detectedFormat;
-          codecName = detectedFormat;
+    final details = await ScopedFileAccess.withReadAccess<AudioDetails?>(
+      candidate,
+      (readableCandidate) async {
+        final file = await taglib.TagLibFile.openAsync(readableCandidate);
+        if (file == null) {
+          lastFailureReason = taglib.TagLibFile.lastError ?? 'Failed to open file $candidate';
+          return null;
         }
-      }
 
-      // Fallback: resolve from candidate extension or fallbackMediaUri if TagLib format was missing
-      if (formatName.isEmpty || codecName.isEmpty) {
-        var ext = p.extension(candidate).replaceAll('.', '').toLowerCase();
-        if (ext == 'cache' || ext == 'tmp') ext = '';
-        if (ext.isEmpty && fallbackMediaUri != null) {
-          var fbExt = p.extension(fallbackMediaUri).replaceAll('.', '').toLowerCase();
-          if (fbExt.contains('?')) fbExt = fbExt.split('?').first;
-          if (fbExt != 'cache' && fbExt != 'tmp') {
-            ext = fbExt;
-          }
-        }
-        if (ext.isNotEmpty) {
-          if (formatName.isEmpty) {
-            formatName = (ext == 'mpeg') ? 'mp3' : (ext == 'mp4' ? 'm4a' : ext);
-          }
-          if (codecName.isEmpty) {
-            if (ext == 'mpeg' || ext == 'mp3') {
+        try {
+          final info = file.audioInfo;
+          final fileSize = (await ScopedFileAccess.stat(readableCandidate))?.size ?? 0;
+
+          final detectedFormat = (file.format ?? info.format)?.trim().toLowerCase();
+          String formatName = '';
+          String codecName = '';
+
+          if (detectedFormat != null &&
+              detectedFormat.isNotEmpty &&
+              detectedFormat != 'cache' &&
+              detectedFormat != 'tmp') {
+            if (detectedFormat == 'mpeg' ||
+                detectedFormat == 'mp3' ||
+                detectedFormat == 'mp1' ||
+                detectedFormat == 'mp2') {
+              formatName = 'mp3';
               codecName = 'mp3';
-            } else if (ext == 'mp4' || ext == 'm4a') {
+            } else if (detectedFormat == 'flac' || detectedFormat == 'oggflac') {
+              formatName = 'flac';
+              codecName = 'flac';
+            } else if (detectedFormat == 'aac') {
+              formatName = 'm4a';
               codecName = 'aac';
+            } else if (detectedFormat == 'alac') {
+              formatName = 'm4a';
+              codecName = 'alac';
+            } else if (detectedFormat == 'mp4') {
+              formatName = 'm4a';
+              codecName = 'aac';
+            } else if (detectedFormat == 'vorbis' || detectedFormat == 'ogg') {
+              formatName = 'ogg';
+              codecName = 'vorbis';
+            } else if (detectedFormat == 'opus') {
+              formatName = 'opus';
+              codecName = 'opus';
+            } else if (detectedFormat == 'wav') {
+              formatName = 'wav';
+              codecName = 'pcm';
+            } else if (detectedFormat == 'aiff') {
+              formatName = 'aiff';
+              codecName = 'pcm';
+            } else if (detectedFormat == 'ape') {
+              formatName = 'ape';
+              codecName = 'ape';
+            } else if (detectedFormat == 'wma') {
+              formatName = 'wma';
+              codecName = 'wma';
+            } else if (detectedFormat == 'wavpack') {
+              formatName = 'wv';
+              codecName = 'wavpack';
+            } else if (detectedFormat == 'mpc') {
+              formatName = 'mpc';
+              codecName = 'musepack';
+            } else if (detectedFormat == 'tta') {
+              formatName = 'tta';
+              codecName = 'tta';
+            } else if (detectedFormat == 'dsf' || detectedFormat == 'dff') {
+              formatName = detectedFormat;
+              codecName = 'dsd';
             } else {
-              codecName = ext;
+              formatName = detectedFormat;
+              codecName = detectedFormat;
             }
           }
-        }
-      }
 
-      return AudioDetails(
-        formatName: formatName,
-        codecName: codecName,
-        duration: info.duration,
-        bitrate: info.bitrate * 1000,
-        sampleRate: info.sampleRate,
-        channels: info.channels,
-        bitDepth: info.bitDepth,
-        bitrateMode: info.bitrateMode,
-        fileSize: fileSize,
-      );
-    } finally {
-      file.close();
+          // Fallback: resolve from candidate extension or fallbackMediaUri if TagLib format was missing
+          if (formatName.isEmpty || codecName.isEmpty) {
+            var ext = p.extension(candidate).replaceAll('.', '').toLowerCase();
+            if (ext == 'cache' || ext == 'tmp') ext = '';
+            if (ext.isEmpty && fallbackMediaUri != null) {
+              var fbExt = p.extension(fallbackMediaUri).replaceAll('.', '').toLowerCase();
+              if (fbExt.contains('?')) fbExt = fbExt.split('?').first;
+              if (fbExt != 'cache' && fbExt != 'tmp') {
+                ext = fbExt;
+              }
+            }
+            if (ext.isNotEmpty) {
+              if (formatName.isEmpty) {
+                formatName = (ext == 'mpeg') ? 'mp3' : (ext == 'mp4' ? 'm4a' : ext);
+              }
+              if (codecName.isEmpty) {
+                if (ext == 'mpeg' || ext == 'mp3') {
+                  codecName = 'mp3';
+                } else if (ext == 'mp4' || ext == 'm4a') {
+                  codecName = 'aac';
+                } else {
+                  codecName = ext;
+                }
+              }
+            }
+          }
+
+          return AudioDetails(
+            formatName: formatName,
+            codecName: codecName,
+            duration: info.duration,
+            bitrate: info.bitrate * 1000,
+            sampleRate: info.sampleRate,
+            channels: info.channels,
+            bitDepth: info.bitDepth,
+            bitrateMode: info.bitrateMode,
+            fileSize: fileSize,
+          );
+        } finally {
+          file.close();
+        }
+      },
+    );
+    if (details != null) {
+      return details;
     }
   }
 
