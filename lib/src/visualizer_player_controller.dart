@@ -1648,14 +1648,22 @@ class AudioCoreController extends ChangeNotifier
     bool clearBeforeWrite = false,
     bool managePlaybackSync = true,
   }) async {
-    final file = path.startsWith('content://') ? null : File(path);
-    if (file != null && !file.existsSync()) {
+    // 存在性判断走插件：SAF 授权目录下的物理路径用 File.existsSync 会假阴性，
+    // 写标签会被误判成「文件不存在」直接返回 false。
+    //
+    // content:// 例外：MediaStore 这类 URI 不是 DocumentsContract 文档，插件的
+    // stat 认不出来，一律当「不存在」会把本来能写的标签拒掉；这类路径仍交给
+    // 原生在真正写入时校验。
+    final isContentUri = path.startsWith('content://');
+    if (!isContentUri && !await ScopedFileAccess.exists(path)) {
       debugPrint(
         '[AudioCore][Metadata] updateMetadata: File does not exist: $path',
       );
       return false;
     }
 
+    // 占用检测需要给原生一个真实路径；content:// 没有，跳过即可。
+    final file = isContentUri ? null : File(path);
     if (file != null && await _isFileOccupied(path)) {
       taglib.TagLibFile.lastError = 'file_occupied';
       debugPrint('[AudioCore][Metadata] File occupied by another app: $path');

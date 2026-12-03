@@ -91,13 +91,26 @@ class AndroidAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     await _channel.invokeMethod('dispose', {'playerId': 'crossfade'});
   }
 
+  /// 把业务侧的路径解析成原生可直接打开的地址（SAF 目录下的文件 → content://）。
+  ///
+  /// 解析归 `scoped_file_access` 管：ExoPlayer 只接收结果，不再自己去读插件的
+  /// 授权映射表。失败时退回原路径——最坏是这首放不出来，不该让 load 抛异常。
+  Future<String> _resolveNativeUrl(String path) async {
+    try {
+      return await ScopedFileAccess.resolveReadableUri(path);
+    } catch (e) {
+      debugPrint('[AndroidAudioEngine] resolveReadableUri failed for $path: $e');
+      return path;
+    }
+  }
+
   @override
   Future<void> load(String path) async {
     _currentPath = path;
     _latestFftCache = const <double>[];
     debugPrint('[AndroidAudioEngine] load path=$path');
     await _channel.invokeMethod('load', {
-      'url': path,
+      'url': await _resolveNativeUrl(path),
       'playerId': _activePlayerId,
     });
   }
@@ -115,7 +128,7 @@ class AndroidAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     _latestFftCache = const <double>[];
     _currentPath = path;
     await _channel.invokeMethod('crossfade', {
-      'path': path,
+      'path': await _resolveNativeUrl(path),
       'durationMs': duration.inMilliseconds,
       if (position != null) 'positionMs': position.inMilliseconds,
       'playerId': _activePlayerId,
@@ -140,7 +153,7 @@ class AndroidAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     );
     _latestFftCache = const <double>[];
     await _channel.invokeMethod('transition', {
-      'path': path,
+      'path': await _resolveNativeUrl(path),
       'durationMs': duration.inMilliseconds,
       if (position != null) 'positionMs': position.inMilliseconds,
       'playerId': _activePlayerId,

@@ -10,7 +10,6 @@ import android.media.audiofx.Equalizer
 import android.media.audiofx.BassBoost
 import android.os.Build
 import android.provider.MediaStore
-import org.json.JSONObject
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -42,7 +41,6 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.TransformationRequest
 
-import android.provider.DocumentsContract
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -584,9 +582,8 @@ class MyExoplayerPlugin :
                 return
             }
             "convertFileWithTransformer" -> {
-                val inputPathRaw = call.argument<String>("inputPath")
+                val inputPath = call.argument<String>("inputPath")
                     ?: return result.error("INVALID_ARGUMENT", "Input path is null", null)
-                val inputPath = resolveUri(context, inputPathRaw)
                 val outputPath = call.argument<String>("outputPath")
                     ?: return result.error("INVALID_ARGUMENT", "Output path is null", null)
                 val bitRate = call.argument<Int>("bitRate")
@@ -629,18 +626,16 @@ class MyExoplayerPlugin :
                 return
             }
             "crossfade" -> {
-                val pathRaw = call.argument<String>("path")
+                val path = call.argument<String>("path")
                     ?: return result.error("INVALID_ARGUMENT", "Path is null", null)
-                val path = resolveUri(context, pathRaw)
                 val durationMs = call.argument<Int>("durationMs")?.toLong() ?: 0L
                 val positionMs = call.argument<Int>("positionMs")?.toLong()
                 handleCrossfade(path, durationMs, positionMs, result)
                 return
             }
             "transition" -> {
-                val pathRaw = call.argument<String>("path")
+                val path = call.argument<String>("path")
                     ?: return result.error("INVALID_ARGUMENT", "Path is null", null)
-                val path = resolveUri(context, pathRaw)
                 val durationMs = call.argument<Int>("durationMs")?.toLong() ?: 0L
                 val positionMs = call.argument<Int>("positionMs")?.toLong()
                 val autoPlay = call.argument<Boolean>("autoPlay") ?: true
@@ -660,8 +655,7 @@ class MyExoplayerPlugin :
                 return
             }
             "load" -> {
-                val urlRaw = call.argument<String>("url") ?: return result.error("INVALID_ARGUMENT", "URL is null", null)
-                val url = resolveUri(context, urlRaw)
+                val url = call.argument<String>("url") ?: return result.error("INVALID_ARGUMENT", "URL is null", null)
                 val ctx = getOrCreatePlayerContext(playerId)
                 cancelActiveCrossfade()
                 NativeLog.d(
@@ -1756,88 +1750,6 @@ class MyExoplayerPlugin :
             result.success(resultMap)
         }
     }
-
-    private fun resolvePhysicalPathToSafUri(context: Context, physicalPath: String): Uri? {
-        try {
-            val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-            val mappingsJson = prefs.getString("flutter.saf_tree_mappings_v1", null) ?: return null
-            val mappings = JSONObject(mappingsJson)
-            
-            val normalizedFile = java.io.File(physicalPath).absolutePath.lowercase()
-            var bestRoot: String? = null
-            var bestTreeUriStr: String? = null
-            
-            val keys = mappings.keys()
-            while (keys.hasNext()) {
-                val rootPath = keys.next()
-                val normalizedRoot = java.io.File(rootPath).absolutePath.lowercase()
-                if (normalizedFile.startsWith(normalizedRoot)) {
-                    if (bestRoot == null || rootPath.length > bestRoot.length) {
-                        bestRoot = rootPath
-                        bestTreeUriStr = mappings.getString(rootPath)
-                    }
-                }
-            }
-            
-            if (bestRoot == null || bestTreeUriStr == null) return null
-            
-            val relativePath = physicalPath.substring(bestRoot.length).trimStart('/', '\\')
-            val normalizedRelativePath = relativePath.replace('\\', '/')
-            
-            val treeUri = Uri.parse(bestTreeUriStr)
-            val treeId = DocumentsContract.getTreeDocumentId(treeUri)
-            
-            val childDocumentId = if (normalizedRelativePath.isEmpty()) {
-                treeId
-            } else {
-                "$treeId/$normalizedRelativePath"
-            }
-            
-            return DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocumentId)
-        } catch (e: Exception) {
-            NativeLog.e("AudioCore", "Error resolving path to SAF URI: ${e.message}")
-            return null
-        }
-    }
-
-    private fun resolveUri(context: Context?, path: String): String {
-        if (context == null) return path
-        if (path.startsWith("content://") || path.startsWith("http://") || path.startsWith("https://")) {
-            return path
-        }
-        val resolved = resolvePhysicalPathToSafUri(context, path)
-        return resolved?.toString() ?: path
-    }
-
-    private fun ensureLocalPath(path: String): Pair<String, Boolean> {
-        if (!path.startsWith("content://")) {
-            NativeLog.v("AudioCore", "ensureLocalPath using direct path=$path")
-            return Pair(path, false)
-        }
-        
-        val ctx = context ?: return Pair(path, false)
-        try {
-            val uri = Uri.parse(path)
-            val tempFile = java.io.File(ctx.cacheDir, "temp_waveform_" + System.currentTimeMillis())
-            NativeLog.d("AudioCore", "ensureLocalPath copying content uri=$path temp=${tempFile.absolutePath}")
-            ctx.contentResolver.openInputStream(uri)?.use { input ->
-                tempFile.outputStream().use { output ->
-                    input.copyTo(output)
-                }
-            }
-            NativeLog.d(
-                "AudioCore",
-                "ensureLocalPath copy finished uri=$path temp=${tempFile.absolutePath} size=${tempFile.length()}",
-            )
-            return Pair(tempFile.absolutePath, true)
-        } catch (e: Exception) {
-            NativeLog.e("AudioCore", "ensureLocalPath failed for $path", e)
-            e.printStackTrace()
-            return Pair(path, false)
-        }
-    }
-
-
 
     private fun downsampleWaveform(amplitudes: List<Double>, targetSize: Int): List<Double> {
         if (targetSize <= 0 || amplitudes.isEmpty()) return emptyList()

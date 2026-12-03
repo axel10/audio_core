@@ -462,10 +462,16 @@ class AudioConverter {
       );
 
       try {
+        // 输入可能在 SAF 授权目录里，原生侧打不开物理路径；由插件解析成
+        // content:// 再交给 Media3Transformer，原生不再自己读授权映射表。
+        final payload = request.toMap();
+        payload['inputPath'] = await ScopedFileAccess.resolveReadableUri(
+          request.inputPath,
+        );
         final rawResult = await _androidConverterChannel
             .invokeMapMethod<String, Object?>(
               'convertFileWithTransformer',
-              request.toMap(),
+              payload,
             );
         if (rawResult == null) {
           throw StateError('Android audio converter returned no result.');
