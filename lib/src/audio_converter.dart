@@ -1019,50 +1019,22 @@ class AudioConverter {
     return pick.path;
   }
 
-  String buildOutputPath({
+  /// 预测本次转码的落盘路径（重名时带 `(1)` 后缀），供 UI 预览。
+  ///
+  /// 存在性探测走 `ScopedFileAccess.exists`，Android SAF 授权目录下也能给出
+  /// 正确结果。但预测终究只是预测——最终路径以 [ConvertResult.outputPath]
+  /// 为准，不要拿这里的返回值做文件操作（转码与写盘之间可能有并发写入）。
+  Future<String> buildOutputPath({
     required String inputPath,
     required String outputDirectory,
     required AudioFormat outputFormat,
     bool ensureUnique = true,
   }) {
-    return _generateUniqueOutputPath(
+    return _resolveUniqueScopedOutputPath(
       inputPath: inputPath,
       outputDirectory: outputDirectory,
       outputFormat: outputFormat,
-      ensureUnique: ensureUnique,
+      overwrite: !ensureUnique,
     );
   }
-}
-
-/// 同步预测输出路径，供 UI 预览使用。
-///
-/// 限制：`File.existsSync` 在 Android SAF 授权目录下会返回 false（假阴性），
-/// 因此 SAF 场景下这里可能返回「首选路径」而实际落盘被加了 `(1)` 后缀。
-/// 真实的输出路径以 [ConvertResult.outputPath] 为准，不要用这里的预测值做
-/// 文件操作。彻底修复方式见 `doc/scoped_file_access_remaining_work.md` P0-3。
-String _generateUniqueOutputPath({
-  required String inputPath,
-  required String outputDirectory,
-  required AudioFormat outputFormat,
-  bool ensureUnique = true,
-}) {
-  final normalizedOutputDirectory = outputDirectory.trim();
-  final baseName = p.basenameWithoutExtension(inputPath);
-  final ext = outputFormat.value;
-  final preferredPath = p.join(normalizedOutputDirectory, '$baseName.$ext');
-  if (!ensureUnique || !File(preferredPath).existsSync()) {
-    return preferredPath;
-  }
-
-  for (var index = 1; index < 1000; index++) {
-    final candidate = p.join(
-      normalizedOutputDirectory,
-      '$baseName ($index).$ext',
-    );
-    if (!File(candidate).existsSync()) {
-      return candidate;
-    }
-  }
-
-  return preferredPath;
 }

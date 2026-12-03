@@ -1317,22 +1317,16 @@ class AudioCoreController extends ChangeNotifier
     return _engine.getAudioPcm(path: path, sampleStride: sampleStride);
   }
 
-  /// Requests Android audio library permission through the platform bridge.
+  /// 申请 Android 媒体库读权限。
+  ///
+  /// 权限的 SDK 版本阶梯与系统弹窗统一由 `scoped_file_access` 承担，这里只
+  /// 转发——不要在 audio_core 里再维护一条申请路径，那会造成双弹窗和
+  /// 「有时能读有时不能」的偶发问题。
   Future<bool> ensureAndroidMediaLibraryPermission() async {
     if (!Platform.isAndroid) return false;
-    try {
-      debugPrint('[AudioCore][MediaLibrary] ensure permission start');
-      final granted = await _androidMediaLibraryChannel.invokeMethod<bool>(
-        'ensureAudioPermission',
-      );
-      debugPrint('[AudioCore][MediaLibrary] ensure permission result=$granted');
-      return granted ?? false;
-    } catch (e) {
-      debugPrint(
-        '[AudioCore][MediaLibrary] ensureAndroidMediaLibraryPermission failed: $e',
-      );
-      return false;
-    }
+    final granted = await ScopedFileAccess.requestMediaReadPermission();
+    debugPrint('[AudioCore][MediaLibrary] ensure permission result=$granted');
+    return granted;
   }
 
   /// Scans Android's MediaStore and returns a strongly typed result.
