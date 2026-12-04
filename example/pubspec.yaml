@@ -47,7 +47,9 @@ dependencies:
   collection: ^1.19.1
   file_picker: ^11.0.2
   scoped_file_access:
-    path: ../../scoped_file_access
+    git:
+      url: https://github.com/axel10/scoped_file_access
+      ref: master
   path: ^1.9.0
   flutter_media_session:
     path: ../flutter-media-session
