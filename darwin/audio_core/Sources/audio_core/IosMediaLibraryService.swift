@@ -2,10 +2,15 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import ImageIO
 import MediaPlayer
+import UIKit
 
 final class IosMediaLibraryService {
   static let shared = IosMediaLibraryService()
+
+  private let itemsLock = NSLock()
+  private var cachedItemsById: [UInt64: MPMediaItem] = [:]
 
   private init() {}
 
@@ -39,6 +44,8 @@ final class IosMediaLibraryService {
 
     var results: [[String: Any]] = []
     results.reserveCapacity(items.count)
+    var itemsById: [UInt64: MPMediaItem] = [:]
+    itemsById.reserveCapacity(items.count)
 
     for item in items {
       // Skip DRM-protected tracks and cloud-only tracks not downloaded locally.
@@ -48,6 +55,7 @@ final class IosMediaLibraryService {
       guard let assetURL = item.assetURL else {
         continue
       }
+      itemsById[item.persistentID] = item
 
       var entry: [String: Any] = [
         "id": String(item.persistentID),
@@ -80,28 +88,132 @@ final class IosMediaLibraryService {
       results.append(entry)
     }
 
+    itemsLock.lock()
+    cachedItemsById = itemsById
+    itemsLock.unlock()
+
     return results
   }
 
-  func extractArtwork(persistentId: String, maxSize: Int) -> Data? {
-    guard let numericId = UInt64(persistentId) else {
-      return nil
+  private func mediaItem(for persistentId: UInt64) -> MPMediaItem? {
+    itemsLock.lock()
+    let cached = cachedItemsById[persistentId]
+    itemsLock.unlock()
+    if let cached {
+      return cached
     }
+
     let predicate = MPMediaPropertyPredicate(
-      value: NSNumber(value: numericId),
+      value: NSNumber(value: persistentId),
       forProperty: MPMediaItemPropertyPersistentID
     )
     let query = MPMediaQuery.songs()
     query.addFilterPredicate(predicate)
-    guard let item = query.items?.first,
-          let artwork = item.artwork else {
+    guard let item = query.items?.first else {
       return nil
     }
-    let targetSize = CGSize(width: maxSize, height: maxSize)
+    itemsLock.lock()
+    cachedItemsById[persistentId] = item
+    itemsLock.unlock()
+    return item
+  }
+
+  func extractArtwork(
+    persistentId: String,
+    assetURLString: String? = nil,
+    maxSize: Int
+  ) -> Data? {
+    let parsedAssetURL: URL?
+    if let raw = assetURLString?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !raw.isEmpty,
+       let url = URL(string: raw),
+       url.scheme == "ipod-library" {
+      parsedAssetURL = url
+    } else {
+      parsedAssetURL = nil
+    }
+
+    let numericId = UInt64(persistentId)
+    var resolvedItem: MPMediaItem?
+    if parsedAssetURL == nil, let numericId {
+      resolvedItem = mediaItem(for: numericId)
+    }
+
+    // Prefer artwork embedded in the audio file over MPMediaItem.artwork,
+    // because iOS/Apple Music library matching can replace item.artwork with a
+    // different version or leave it nil even when the file has embedded art.
+    let assetURL = parsedAssetURL ?? resolvedItem?.assetURL
+    if let assetURL {
+      let asset = AVURLAsset(url: assetURL)
+      let embeddedData = Self.embeddedArtworkData(in: asset.commonMetadata)
+        ?? Self.embeddedArtworkData(in: asset.metadata(forFormat: .iTunesMetadata))
+        ?? Self.embeddedArtworkData(in: asset.metadata(forFormat: .id3Metadata))
+      if let embeddedData, !embeddedData.isEmpty {
+        if maxSize <= 0 {
+          return embeddedData
+        }
+        return Self.resizedJpegData(from: embeddedData, maxPixelSize: maxSize)
+          ?? embeddedData
+      }
+    }
+
+    if resolvedItem == nil, let numericId {
+      resolvedItem = mediaItem(for: numericId)
+    }
+
+    guard let artwork = resolvedItem?.artwork else {
+      return nil
+    }
+    let targetSize: CGSize
+    if maxSize > 0 {
+      targetSize = CGSize(width: maxSize, height: maxSize)
+    } else if artwork.bounds.width > 0, artwork.bounds.height > 0 {
+      targetSize = artwork.bounds.size
+    } else {
+      targetSize = CGSize(width: 1200, height: 1200)
+    }
     guard let image = artwork.image(at: targetSize) else {
       return nil
     }
     return image.jpegData(compressionQuality: 0.85)
+  }
+
+  private static func embeddedArtworkData(in items: [AVMetadataItem]) -> Data? {
+    for item in items {
+      let key = item.commonKey?.rawValue
+        ?? item.identifier?.rawValue
+        ?? ""
+      let lowered = key.lowercased()
+      guard lowered.contains("artwork") || lowered.contains("covr") || lowered.contains("apic") else {
+        continue
+      }
+      if let data = item.value as? Data, !data.isEmpty {
+        return data
+      }
+      if let dict = item.value as? [String: Any],
+         let data = dict["data"] as? Data,
+         !data.isEmpty {
+        return data
+      }
+    }
+    return nil
+  }
+
+  private static func resizedJpegData(from data: Data, maxPixelSize: Int) -> Data? {
+    guard maxPixelSize > 0,
+          let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+      return nil
+    }
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceShouldCacheImmediately: true,
+      kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+    ]
+    guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+      return UIImage(data: data)?.jpegData(compressionQuality: 0.85)
+    }
+    return UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.85)
   }
 
   func extractAudioDetails(assetURLString: String) -> [String: Any]? {

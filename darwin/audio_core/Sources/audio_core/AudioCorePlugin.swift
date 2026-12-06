@@ -133,11 +133,13 @@ public final class AudioCorePlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         result(FlutterError(code: "INVALID_ARGUMENT", message: "id is null", details: nil))
         return
       }
+      let assetUri = Self.readString(call.arguments, key: "uri")
       let maxSize = (call.arguments as? [String: Any])?["maxSize"] as? Int ?? 500
       DispatchQueue.global(qos: .userInitiated).async {
         let data = IosMediaLibraryService.shared.extractArtwork(
           persistentId: id,
-          maxSize: max(64, maxSize)
+          assetURLString: assetUri,
+          maxSize: maxSize <= 0 ? 0 : max(64, maxSize)
         )
         DispatchQueue.main.async {
           result(data.map { FlutterStandardTypedData(bytes: $0) })

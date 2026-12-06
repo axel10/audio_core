@@ -1556,8 +1556,12 @@ class AudioCoreController extends ChangeNotifier
   }
 
   /// Extracts JPEG artwork bytes for an iOS `MPMediaItem` by persistent ID.
+  ///
+  /// Passing [assetUri] (`ipod-library://...`) lets the native side read
+  /// embedded artwork via `AVURLAsset` without querying `MPMediaLibrary`.
   Future<Uint8List?> extractIosMediaArtwork(
     String persistentId, {
+    String? assetUri,
     int maxSize = 500,
   }) async {
     if (!Platform.isIOS || persistentId.isEmpty) {
@@ -1566,7 +1570,11 @@ class AudioCoreController extends ChangeNotifier
     try {
       return await _applePlayerChannel.invokeMethod<Uint8List>(
         'extractIosMediaArtwork',
-        <String, Object?>{'id': persistentId, 'maxSize': maxSize},
+        <String, Object?>{
+          'id': persistentId,
+          if (assetUri != null && assetUri.isNotEmpty) 'uri': assetUri,
+          'maxSize': maxSize,
+        },
       );
     } catch (e) {
       debugPrint(
