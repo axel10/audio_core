@@ -87,6 +87,8 @@ class ConvertRequest {
     this.extraOptions,
     this.customArgs,
     this.useSystemEncoder = false,
+    this.startMs,
+    this.endMs,
   });
 
   final String inputPath;
@@ -101,6 +103,8 @@ class ConvertRequest {
   final Map<String, String>? extraOptions;
   final List<String>? customArgs;
   final bool useSystemEncoder;
+  final int? startMs;
+  final int? endMs;
 
   /// 只用于覆盖 [outputPath]：`withWritableFile` 会把目标路径换成临时 staging
   /// 路径交给转换器，转换完成后再改回逻辑目标路径。
@@ -118,6 +122,8 @@ class ConvertRequest {
       extraOptions: extraOptions,
       customArgs: customArgs,
       useSystemEncoder: useSystemEncoder,
+      startMs: startMs,
+      endMs: endMs,
     );
   }
 
@@ -139,6 +145,8 @@ class ConvertRequest {
     Map<String, String>? extraOptions,
     List<String>? customArgs,
     bool useSystemEncoder = false,
+    int? startMs,
+    int? endMs,
     bool overwrite = false,
   }) {
     final baseName = p.basenameWithoutExtension(inputPath);
@@ -160,6 +168,8 @@ class ConvertRequest {
       extraOptions: extraOptions,
       customArgs: customArgs,
       useSystemEncoder: useSystemEncoder,
+      startMs: startMs,
+      endMs: endMs,
     );
   }
 
@@ -177,6 +187,8 @@ class ConvertRequest {
       'extraOptions': extraOptions,
       'customArgs': customArgs,
       'useSystemEncoder': useSystemEncoder,
+      'startMs': startMs,
+      'endMs': endMs,
     };
   }
 }
@@ -449,7 +461,9 @@ class AudioConverter {
     }
     if (Platform.isAndroid &&
         request.useSystemEncoder &&
-        request.outputFormat == AudioFormat.m4a) {
+        request.outputFormat == AudioFormat.m4a &&
+        request.startMs == null &&
+        request.endMs == null) {
       onProgress?.call(
         ConversionProgress(
           completedFiles: 0,
@@ -547,6 +561,8 @@ class AudioConverter {
           allowFallbackToFfmpeg: request.allowFallbackToFfmpeg,
           extraOptions: request.extraOptions,
           customArgs: request.customArgs,
+          startMs: request.startMs,
+          endMs: request.endMs,
         );
         final rustStream = rust_api.convertFileWithProgress(
           requestJson: jsonEncode(rustRequest.toMap()),
@@ -721,6 +737,9 @@ class AudioConverter {
     Map<String, String>? extraOptions,
     List<String>? customArgs,
     bool useSystemEncoder = false,
+    int? startMs,
+    int? endMs,
+    String? outputFileName,
     AudioConverterProgressCallback? onProgress,
     bool overwrite = false,
   }) async {
@@ -738,6 +757,8 @@ class AudioConverter {
           extraOptions: extraOptions,
           customArgs: customArgs,
           useSystemEncoder: useSystemEncoder,
+          startMs: startMs,
+          endMs: endMs,
           overwrite: overwrite,
         ).copyWith(outputPath: targetPath);
 
@@ -746,6 +767,7 @@ class AudioConverter {
       inputPath: inputPath,
       outputDirectory: outputDirectory,
       outputFormat: outputFormat,
+      outputFileName: outputFileName,
       overwrite: overwrite,
     );
 
@@ -893,10 +915,14 @@ class AudioConverter {
     required String inputPath,
     required String outputDirectory,
     required AudioFormat outputFormat,
+    String? outputFileName,
     required bool overwrite,
   }) async {
     final normalizedDir = outputDirectory.trim();
-    final baseName = p.basenameWithoutExtension(inputPath);
+    final customBase = outputFileName?.trim();
+    final baseName = (customBase != null && customBase.isNotEmpty)
+        ? customBase
+        : p.basenameWithoutExtension(inputPath);
     final ext = outputFormat.value;
     final preferredPath = p.join(normalizedDir, '$baseName.$ext');
     if (overwrite || !await ScopedFileAccess.fileExists(preferredPath)) {

@@ -37,6 +37,9 @@ struct Transcoder<'a> {
     input_duration_us: Option<i64>,
     input_sample_rate: u32,
     decoded_sample_count: u64,
+    trim_start_sample: u64,
+    trim_start_us: i64,
+    trim_end_sample: Option<u64>,
     progress_sink: Option<&'a StreamSink<String>>,
     last_reported_position_us: Option<i64>,
     last_reported_fraction: f64,
@@ -46,6 +49,82 @@ struct Transcoder<'a> {
 
 const PROGRESS_EMIT_INTERVAL_US: i64 = 100_000;
 const PROGRESS_EMIT_FRACTION_STEP: f64 = 0.002;
+
+fn resolve_trim_bounds_ms(
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+) -> Result<(Option<i64>, Option<i64>), String> {
+    let normalized_start = start_ms.map(|ms| ms.max(0));
+    if let Some(end) = end_ms {
+        let effective_start = normalized_start.unwrap_or(0);
+        if end <= effective_start {
+            return Err("invalid trim range: endMs must be greater than startMs".to_string());
+        }
+    }
+    Ok((normalized_start.filter(|&ms| ms > 0), end_ms))
+}
+
+fn ms_to_sample_index(ms: i64, sample_rate: u32) -> Option<u64> {
+    if ms <= 0 || sample_rate == 0 {
+        return None;
+    }
+    let samples = (ms as u128).saturating_mul(u128::from(sample_rate)) / 1000;
+    Some(samples.min(u128::from(u64::MAX)) as u64)
+}
+
+fn slice_audio_frame(
+    src: &frame::Audio,
+    start_sample: usize,
+    len: usize,
+) -> Result<frame::Audio, String> {
+    let total_samples = src.samples();
+    if start_sample.saturating_add(len) > total_samples {
+        return Err(format!(
+            "slice_audio_frame out of bounds: start={start_sample} len={len} total={total_samples}"
+        ));
+    }
+    let sample_fmt = src.format();
+    let bps = sample_fmt.bytes();
+    if bps == 0 {
+        return Err(format!("unsupported sample format for slicing: {}", sample_fmt.name()));
+    }
+    let channel_layout = if src.channel_layout().is_empty() {
+        ffmpeg::ChannelLayout::default(i32::from(src.channels()))
+    } else {
+        src.channel_layout()
+    };
+
+    let mut dst = frame::Audio::new(sample_fmt, len, channel_layout);
+    dst.set_rate(src.rate());
+
+    if src.is_planar() {
+        let planes = src.planes();
+        let copy_bytes = len * bps;
+        let start_byte = start_sample * bps;
+        for plane in 0..planes {
+            let src_plane = src.data(plane);
+            let dst_plane = dst.data_mut(plane);
+            if src_plane.len() < start_byte + copy_bytes || dst_plane.len() < copy_bytes {
+                return Err("planar audio frame buffer smaller than expected".to_string());
+            }
+            dst_plane[..copy_bytes]
+                .copy_from_slice(&src_plane[start_byte..start_byte + copy_bytes]);
+        }
+    } else {
+        let channels = usize::from(src.channels().max(1));
+        let stride = bps * channels;
+        let copy_bytes = len * stride;
+        let start_byte = start_sample * stride;
+        let src_data = src.data(0);
+        let dst_data = dst.data_mut(0);
+        if src_data.len() < start_byte + copy_bytes || dst_data.len() < copy_bytes {
+            return Err("packed audio frame buffer smaller than expected".to_string());
+        }
+        dst_data[..copy_bytes].copy_from_slice(&src_data[start_byte..start_byte + copy_bytes]);
+    }
+
+    Ok(dst)
+}
 
 fn build_transcoder<'a>(
     ictx: &mut format::context::Input,
@@ -214,16 +293,29 @@ fn build_transcoder<'a>(
     stream.set_time_base((1, sample_rate as i32));
     stream.set_parameters(&encoder);
 
+    let input_sample_rate = decoder.rate();
+    let (trim_start_ms, trim_end_ms) = resolve_trim_bounds_ms(request.start_ms, request.end_ms)?;
+    let trim_start_sample = trim_start_ms
+        .and_then(|ms| ms_to_sample_index(ms, input_sample_rate))
+        .unwrap_or(0);
+    let trim_end_sample = trim_end_ms.and_then(|ms| ms_to_sample_index(ms, input_sample_rate));
+    let trim_start_us = trim_start_ms.map(|ms| ms.saturating_mul(1000)).unwrap_or(0);
+    let trim_end_us = trim_end_ms.map(|ms| ms.saturating_mul(1000));
+
     let filter = build_filter_graph(&decoder, &encoder)?;
     let encoder_time_base = encoder.time_base();
     let out_time_base = stream.time_base();
-    let input_sample_rate = decoder.rate();
-    let input_duration_us = match ictx.duration() {
+    let raw_input_duration_us = match ictx.duration() {
         duration if duration > 0 => Some(duration),
         _ => match input_stream.duration() {
             duration if duration > 0 => Some(duration.rescale(input_stream.time_base(), TIME_BASE)),
             _ => None,
         },
+    };
+    let input_duration_us = match (trim_end_us, raw_input_duration_us) {
+        (Some(end_us), _) => Some((end_us - trim_start_us).max(0)),
+        (None, Some(total_us)) if trim_start_us > 0 => Some((total_us - trim_start_us).max(0)),
+        _ => raw_input_duration_us,
     };
     let mut debug_log = String::new();
     push_log_line(
@@ -296,6 +388,9 @@ fn build_transcoder<'a>(
         input_duration_us,
         input_sample_rate,
         decoded_sample_count: 0,
+        trim_start_sample,
+        trim_start_us,
+        trim_end_sample,
         progress_sink,
         last_reported_position_us: None,
         last_reported_fraction: -1.0,
@@ -535,10 +630,18 @@ impl<'a> Transcoder<'a> {
         self.encoder.send_eof().map_err(|error| error.to_string())
     }
 
+    fn reached_trim_end(&self) -> bool {
+        self.trim_end_sample
+            .is_some_and(|end| self.decoded_sample_count >= end)
+    }
+
     fn receive_and_process_decoded_frames(
         &mut self,
         octx: &mut format::context::Output,
     ) -> Result<bool, String> {
+        if self.reached_trim_end() {
+            return Ok(false);
+        }
         let mut decoded = frame::Audio::empty();
         loop {
             match self.decoder.receive_frame(&mut decoded) {
@@ -558,6 +661,8 @@ impl<'a> Transcoder<'a> {
                             (Some(frame), _) => (Some(frame), "negative_frame_timestamp"),
                             _ => (None, "missing"),
                         };
+                    let relative_position_us =
+                        current_position_us.map(|pos| (pos - self.trim_start_us).max(0));
                     if self.decoded_frame_logs < debug_frame_limit() {
                         push_log_line(
                             &mut self.debug_log,
@@ -573,20 +678,69 @@ impl<'a> Transcoder<'a> {
                         frame_timestamp,
                         frame_position_us,
                         sample_position_us,
-                        current_position_us,
+                        relative_position_us,
                         position_source,
                         self.input_duration_us,
                     );
                     self.emit_progress(
-                        current_position_us,
+                        relative_position_us,
                         Some("Transcoding audio".to_string()),
                         false,
                     );
-                    self.decoded_sample_count = self
-                        .decoded_sample_count
-                        .saturating_add(decoded.samples() as u64);
-                    self.add_frame_to_filter(&decoded)?;
-                    self.get_and_process_filtered_frames(octx)?;
+                    let frame_samples = decoded.samples();
+                    let frame_start_sample = self.decoded_sample_count;
+                    let frame_end_sample = frame_start_sample.saturating_add(frame_samples as u64);
+                    self.decoded_sample_count = frame_end_sample;
+
+                    let has_trim = self.trim_start_sample > 0 || self.trim_end_sample.is_some();
+                    if has_trim {
+                        let trim_start = self.trim_start_sample;
+                        let trim_end = self.trim_end_sample.unwrap_or(u64::MAX);
+
+                        if frame_end_sample <= trim_start {
+                            continue;
+                        }
+                        if frame_start_sample >= trim_end {
+                            return Ok(false);
+                        }
+
+                        let keep_start = trim_start.saturating_sub(frame_start_sample) as usize;
+                        let keep_end = (trim_end.min(frame_end_sample) - frame_start_sample) as usize;
+                        let keep_len = keep_end.saturating_sub(keep_start);
+                        if keep_len == 0 {
+                            if self.reached_trim_end() {
+                                return Ok(false);
+                            }
+                            continue;
+                        }
+
+                        let rel_pts = if self.input_sample_rate > 0 {
+                            let rel_samples = (frame_start_sample + keep_start as u64)
+                                .saturating_sub(trim_start) as i64;
+                            Some(rel_samples.rescale(
+                                ffmpeg::Rational::new(1, self.input_sample_rate as i32),
+                                self.decoder_time_base,
+                            ))
+                        } else {
+                            frame_timestamp
+                        };
+
+                        if keep_start == 0 && keep_len == frame_samples {
+                            decoded.set_pts(rel_pts);
+                            self.add_frame_to_filter(&decoded)?;
+                        } else {
+                            let mut sliced = slice_audio_frame(&decoded, keep_start, keep_len)?;
+                            sliced.set_pts(rel_pts);
+                            self.add_frame_to_filter(&sliced)?;
+                        }
+                        self.get_and_process_filtered_frames(octx)?;
+                        if self.reached_trim_end() {
+                            return Ok(false);
+                        }
+                    } else {
+                        self.add_frame_to_filter(&decoded)?;
+                        self.get_and_process_filtered_frames(octx)?;
+                    }
                 }
                 Err(error) if matches!(error, ffmpeg::Error::Other { errno } if errno == ffmpeg::util::error::EAGAIN) =>
                 {
@@ -789,6 +943,10 @@ pub(crate) fn transcode_direct(
             ),
         );
     }
+    resolve_trim_bounds_ms(request.start_ms, request.end_ms).map_err(|error| {
+        ConversionFailure::with_log(error, debug_log.clone())
+    })?;
+
     push_log_line(
         &mut debug_log,
         format!("stage=open_input path={input_path}"),
@@ -800,12 +958,32 @@ pub(crate) fn transcode_direct(
         &mut debug_log,
         format!("stage=open_output path={output_path}"),
     );
-    let mut octx = format::output(&output_path).map_err(|error| {
+    let result = transcode_with_open_input(
+        &mut ictx,
+        &output_path,
+        request,
+        progress_sink,
+        &mut debug_log,
+    );
+    if result.is_err() {
+        let _ = std::fs::remove_file(&output_path);
+    }
+    result
+}
+
+fn transcode_with_open_input(
+    ictx: &mut format::context::Input,
+    output_path: &str,
+    request: &AndroidConvertRequest,
+    progress_sink: Option<&StreamSink<String>>,
+    debug_log: &mut String,
+) -> Result<AndroidConvertResult, ConversionFailure> {
+    let mut octx = format::output(output_path).map_err(|error| {
         ConversionFailure::with_log(format!("open_output failed: {error}"), debug_log.clone())
     })?;
-    push_log_line(&mut debug_log, "stage=build_transcoder");
+    push_log_line(debug_log, "stage=build_transcoder");
     let mut transcoder =
-        build_transcoder(&mut ictx, &mut octx, request, progress_sink).map_err(|error| {
+        build_transcoder(ictx, &mut octx, request, progress_sink).map_err(|error| {
             ConversionFailure::with_log(
                 format!("build_transcoder failed: {error}"),
                 debug_log.clone(),
@@ -853,20 +1031,22 @@ pub(crate) fn transcode_direct(
         }
     }
 
-    transcoder.send_eof_to_decoder().map_err(|error| {
-        ConversionFailure::with_log(
-            format!("send_eof_to_decoder failed: {error}"),
-            transcoder.debug_log.clone(),
-        )
-    })?;
-    let _ = transcoder
-        .receive_and_process_decoded_frames(&mut octx)
-        .map_err(|error| {
+    if !transcoder.reached_trim_end() {
+        transcoder.send_eof_to_decoder().map_err(|error| {
             ConversionFailure::with_log(
-                format!("drain_decoded_frames failed: {error}"),
+                format!("send_eof_to_decoder failed: {error}"),
                 transcoder.debug_log.clone(),
             )
         })?;
+        let _ = transcoder
+            .receive_and_process_decoded_frames(&mut octx)
+            .map_err(|error| {
+                ConversionFailure::with_log(
+                    format!("drain_decoded_frames failed: {error}"),
+                    transcoder.debug_log.clone(),
+                )
+            })?;
+    }
     transcoder.flush_filter().map_err(|error| {
         ConversionFailure::with_log(
             format!("flush_filter failed: {error}"),
@@ -908,7 +1088,7 @@ pub(crate) fn transcode_direct(
     Ok(AndroidConvertResult {
         success: true,
         command: None,
-        output_path: Some(output_path),
+        output_path: Some(output_path.to_string()),
         engine: Some("rust-ffmpeg".to_string()),
         output_format: Some(output_format_key(&request.output_format)),
         error_code: None,
@@ -917,4 +1097,97 @@ pub(crate) fn transcode_direct(
         stderr: None,
         raw_log: Some(raw_log),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn resolve_trim_bounds_rejects_inverted_range() {
+        assert!(resolve_trim_bounds_ms(Some(5000), Some(5000)).is_err());
+        assert!(resolve_trim_bounds_ms(Some(6000), Some(4000)).is_err());
+        assert!(resolve_trim_bounds_ms(None, Some(0)).is_err());
+    }
+
+    #[test]
+    fn resolve_trim_bounds_normalizes_negative_start() {
+        assert_eq!(resolve_trim_bounds_ms(Some(-100), Some(2000)).unwrap(), (None, Some(2000)));
+        assert_eq!(resolve_trim_bounds_ms(Some(1000), Some(2000)).unwrap(), (Some(1000), Some(2000)));
+        assert_eq!(resolve_trim_bounds_ms(None, None).unwrap(), (None, None));
+    }
+
+    #[test]
+    fn transcode_direct_trims_wav_to_flac_accurately() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("vynody_trim_test_{unique}"));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let input_wav = temp_dir.join("input.wav");
+        let output_flac = temp_dir.join("trimmed.flac");
+
+        // Write a 2-second 44100Hz 16-bit stereo PCM WAV file.
+        let sample_rate: u32 = 44_100;
+        let channels: u16 = 2;
+        let total_frames: u32 = sample_rate * 2;
+        let data_bytes: u32 = total_frames * u32::from(channels) * 2;
+        {
+            let mut file = std::fs::File::create(&input_wav).unwrap();
+            file.write_all(b"RIFF").unwrap();
+            file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+            file.write_all(b"WAVE").unwrap();
+            file.write_all(b"fmt ").unwrap();
+            file.write_all(&16u32.to_le_bytes()).unwrap();
+            file.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+            file.write_all(&channels.to_le_bytes()).unwrap();
+            file.write_all(&sample_rate.to_le_bytes()).unwrap();
+            file.write_all(&(sample_rate * u32::from(channels) * 2).to_le_bytes()).unwrap();
+            file.write_all(&(channels * 2).to_le_bytes()).unwrap();
+            file.write_all(&16u16.to_le_bytes()).unwrap();
+            file.write_all(b"data").unwrap();
+            file.write_all(&data_bytes.to_le_bytes()).unwrap();
+            let mut pcm = Vec::with_capacity(data_bytes as usize);
+            for i in 0..total_frames {
+                let sample = ((i % 100) as i16) * 200;
+                pcm.extend_from_slice(&sample.to_le_bytes());
+                pcm.extend_from_slice(&sample.to_le_bytes());
+            }
+            file.write_all(&pcm).unwrap();
+        }
+
+        let request = AndroidConvertRequest {
+            input_path: input_wav.to_string_lossy().to_string(),
+            output_path: output_flac.to_string_lossy().to_string(),
+            output_format: "flac".to_string(),
+            sample_rate: None,
+            channels: None,
+            bit_rate: None,
+            bit_rate_mode: None,
+            aac_encoder: None,
+            allow_fallback_to_ffmpeg: Some(true),
+            extra_options: None,
+            start_ms: Some(500),
+            end_ms: Some(1500),
+        };
+
+        let result = transcode_direct(&request, None);
+        assert!(result.is_ok(), "transcode_direct failed: {:?}", result.err());
+        let ok = result.unwrap();
+        assert!(ok.success);
+
+        let meta = std::fs::metadata(&output_flac).unwrap();
+        assert!(meta.len() > 0, "trimmed FLAC should be non-empty");
+
+        let probe = format::input(&output_flac).unwrap();
+        let duration_ms = probe.duration() / 1000;
+        assert!(
+            (900..=1100).contains(&duration_ms),
+            "expected ~1000ms trimmed FLAC, got {duration_ms}ms"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

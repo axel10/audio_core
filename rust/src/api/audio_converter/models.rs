@@ -20,6 +20,8 @@ pub(crate) struct AndroidConvertRequest {
     pub aac_encoder: Option<String>,
     pub allow_fallback_to_ffmpeg: Option<bool>,
     pub extra_options: Option<HashMap<String, String>>,
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
