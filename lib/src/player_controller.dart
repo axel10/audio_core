@@ -27,6 +27,10 @@ class PlayerController extends ChangeNotifier {
   DateTime _lastPlayCommandTime = DateTime.fromMillisecondsSinceEpoch(0);
   bool _isAudioSessionTransitioning = false;
 
+  /// Optional async hook invoked right before starting native playback
+  /// (e.g. to ensure iOS AVAudioSession is active before AudioUnit starts).
+  Future<void> Function()? onBeforePlay;
+
   // --- Getters ---
   String? get currentPath => _selectedPath;
   String? get error => _error;
@@ -268,6 +272,15 @@ class PlayerController extends ChangeNotifier {
         await seek(Duration.zero);
       }
 
+      final beforePlay = onBeforePlay;
+      if (beforePlay != null) {
+        try {
+          await beforePlay();
+        } catch (e) {
+          debugPrint('[PlayerController] onBeforePlay failed: $e');
+        }
+      }
+
       final fadeDuration = _playFadeDuration(
         withFade: withFade,
         wasPaused: wasPaused,
@@ -481,6 +494,9 @@ class PlayerController extends ChangeNotifier {
       return;
     }
 
+    final prevIsPlaying = _isPlaying;
+    final prevPlayerState = _playerState;
+
     _position = position;
     _isPlaying = isPlaying;
 
@@ -490,6 +506,15 @@ class PlayerController extends ChangeNotifier {
       _playerState = PlayerState.completed;
     } else if (_selectedPath != null) {
       _playerState = PlayerState.paused;
+    }
+
+    if (prevIsPlaying != _isPlaying || prevPlayerState != _playerState) {
+      debugPrint(
+        '[PlayerController] applySnapshot state changed: '
+        'isPlaying $prevIsPlaying->$_isPlaying, '
+        'state $prevPlayerState->$_playerState, '
+        'nativeState=${playbackState ?? "null"}, posMs=${position.inMilliseconds}',
+      );
     }
 
     notifyListeners();
