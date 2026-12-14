@@ -184,7 +184,9 @@ class MyExoplayerPlugin :
                         "playWhenReady=${ctxRef.player.playWhenReady} state=${ctxRef.player.playbackState} " +
                         "pos=${ctxRef.player.currentPosition}",
                 )
-                playerContexts[ctxRef.id]?.fftProcessor?.isPaused = !isPlaying
+                playerContexts[ctxRef.id]?.let { playerContext ->
+                    instance?.syncFftProcessorPausedState(playerContext)
+                }
                 instance?.sendPlayerState(ctxRef.id)
             }
 
@@ -229,6 +231,8 @@ class MyExoplayerPlugin :
     private val fftEmitLock = Any()
     private val fftQueue = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, FloatArray>>()
     private var fftConsumerActive: Boolean = false
+    @Volatile
+    private var fftCaptureEnabled: Boolean = false
     private val activeTransformers = java.util.concurrent.ConcurrentHashMap<String, Transformer>()
 
     private data class FftGroupingConfig(
@@ -500,6 +504,7 @@ class MyExoplayerPlugin :
         applyReverbConfig(rustReverbProcessor, reverbConfig)
         
         val ctx = PlayerContext(id, player, fftProcessor, cppEqualizerProcessor, rustReverbProcessor)
+        syncFftProcessorPausedState(ctx)
         fftProcessor.updateGroupingOptions(
             fftGroupingConfig.frequencyGroups,
             fftGroupingConfig.skipHighFrequencyGroups,
@@ -881,9 +886,12 @@ class MyExoplayerPlugin :
             }
             "setFftCaptureEnabled" -> {
                 val enabled = call.argument<Boolean>("enabled") ?: false
-                val isPaused = !enabled
+                fftCaptureEnabled = enabled
                 playerContexts.values.forEach { playerContext ->
-                    playerContext.fftProcessor.isPaused = isPaused
+                    syncFftProcessorPausedState(playerContext)
+                }
+                if (!enabled) {
+                    clearPendingFftQueue()
                 }
                 result.success(null)
             }
@@ -1814,7 +1822,20 @@ class MyExoplayerPlugin :
         return contexts
     }
 
+    private fun syncFftProcessorPausedState(ctx: PlayerContext) {
+        ctx.fftProcessor.isPaused = !fftCaptureEnabled || !ctx.player.isPlaying
+    }
+
+    private fun clearPendingFftQueue() {
+        synchronized(fftEmitLock) {
+            fftQueue.clear()
+            fftConsumerActive = false
+        }
+        fftEmitHandler.removeCallbacks(fftConsumerRunnable)
+    }
+
     private fun emitFftData(playerId: String, magnitudes: FloatArray) {
+        if (!fftCaptureEnabled) return
         if (activeCrossfadeSession != null && playerId == MAIN_PLAYER_ID) return
         val routedPlayerId =
             if (activeCrossfadeSession != null && playerId == CROSSFADE_PLAYER_ID) {

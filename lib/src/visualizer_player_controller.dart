@@ -1064,7 +1064,7 @@ class AudioCoreController extends ChangeNotifier
 
   void _syncTicks() {
     if (player.isPlaying) {
-      if (visualizer.enabled) {
+      if (visualizer.enabled && !_isBackgroundThrottled) {
         _stopPositionTick();
         _startVisualizerTicks();
       } else {
@@ -1073,7 +1073,7 @@ class AudioCoreController extends ChangeNotifier
       }
     } else {
       _stopPositionTick();
-      if (!visualizer.enabled) {
+      if (!visualizer.enabled || _isBackgroundThrottled) {
         _stopVisualizerTicks();
       }
     }
@@ -1086,6 +1086,9 @@ class AudioCoreController extends ChangeNotifier
     if (!throttled) {
       _advanceLocalPosition();
     }
+    unawaited(
+      _engine.setFftCaptureEnabled(visualizer.enabled && !_isBackgroundThrottled),
+    );
     _syncTicks();
   }
 
@@ -1123,7 +1126,9 @@ class AudioCoreController extends ChangeNotifier
   }
 
   void _handleVisualizerChanges() {
-    unawaited(_engine.setFftCaptureEnabled(visualizer.enabled));
+    unawaited(
+      _engine.setFftCaptureEnabled(visualizer.enabled && !_isBackgroundThrottled),
+    );
     _syncTicks();
   }
 

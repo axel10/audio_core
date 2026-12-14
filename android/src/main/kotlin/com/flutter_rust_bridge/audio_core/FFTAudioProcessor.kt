@@ -82,11 +82,20 @@ class FFTAudioProcessor(private val fftSize: Int = 1024) : BaseAudioProcessor() 
         val remaining = inputBuffer.remaining()
         val encoding = inputAudioFormat.encoding
         val channelCount = inputAudioFormat.channelCount
-        
+        val paused = isPaused
+
+        if (paused && encoding == C.ENCODING_PCM_16BIT) {
+            // Fast passthrough when FFT capture is disabled/paused: avoid per-sample Kotlin loop.
+            val outputBuffer = replaceOutputBuffer(remaining)
+            outputBuffer.put(inputBuffer)
+            outputBuffer.flip()
+            return
+        }
+
         val bytesPerSample = if (encoding == C.ENCODING_PCM_16BIT) 2 else 4
         val bytesPerFrame = bytesPerSample * channelCount
         val frameCount = remaining / bytesPerFrame
-        
+
         // Output will always be 16-bit
         val outputSize = frameCount * 2 * channelCount
         val outputBuffer = replaceOutputBuffer(outputSize)
@@ -97,13 +106,17 @@ class FFTAudioProcessor(private val fftSize: Int = 1024) : BaseAudioProcessor() 
                 var sum = 0f
                 for (c in 0 until channelCount) {
                     val sample = floatBuffer.get()
-                    sum += sample
-                    
+                    if (!paused) {
+                        sum += sample
+                    }
+
                     // Convert and put to output
                     val clamped = if (sample > 1f) 1f else if (sample < -1f) -1f else sample
                     outputBuffer.putShort((clamped * 32767.0f).toInt().toShort())
                 }
-                processSample(sum / channelCount)
+                if (!paused) {
+                    processSample(sum / channelCount)
+                }
             }
         } else {
             val shortBuffer = inputBuffer.asShortBuffer()
@@ -112,7 +125,7 @@ class FFTAudioProcessor(private val fftSize: Int = 1024) : BaseAudioProcessor() 
                 for (c in 0 until channelCount) {
                     val sample = shortBuffer.get()
                     sum += sample.toFloat()
-                    
+
                     // Already 16-bit, just put to output
                     outputBuffer.putShort(sample)
                 }
