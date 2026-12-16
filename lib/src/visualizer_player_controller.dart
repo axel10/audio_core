@@ -268,8 +268,8 @@ class AudioCoreController extends ChangeNotifier
   late final AudioEngine _engine;
 
   Future<void> initialize() async {
-    debugPrint('AudioCoreController: Starting initialization');
     if (_initialized) return;
+    debugPrint('AudioCoreController: Starting initialization');
     if (!isSupported) {
       debugPrint('AudioCoreController: NOT SUPPORTED');
       player.setError(

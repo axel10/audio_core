@@ -234,6 +234,17 @@ class MyExoplayerPlugin :
     @Volatile
     private var fftCaptureEnabled: Boolean = false
     private val activeTransformers = java.util.concurrent.ConcurrentHashMap<String, Transformer>()
+    private var mediaLibraryExecutor: java.util.concurrent.ExecutorService? = null
+
+    private fun getMediaLibraryExecutor(): java.util.concurrent.ExecutorService {
+        val existing = mediaLibraryExecutor
+        if (existing != null && !existing.isShutdown) {
+            return existing
+        }
+        return java.util.concurrent.Executors.newSingleThreadExecutor().also {
+            mediaLibraryExecutor = it
+        }
+    }
 
     private data class FftGroupingConfig(
         val frequencyGroups: Int = 32,
@@ -1098,12 +1109,13 @@ class MyExoplayerPlugin :
     }
 
     private fun handleScanAudioLibrary(result: Result) {
+        val permissionGranted = hasAudioPermission()
         NativeLog.d(
             "AudioCore",
             "handleScanAudioLibrary start sdk=${Build.VERSION.SDK_INT} " +
-                "permission=${hasAudioPermission()}",
+                "permission=$permissionGranted",
         )
-        if (!hasAudioPermission()) {
+        if (!permissionGranted) {
             result.error(
                 "PERMISSION_DENIED",
                 "Audio library permission has not been granted.",
@@ -1117,118 +1129,124 @@ class MyExoplayerPlugin :
             return
         }
 
-        val projectionColumns = mutableListOf(
-            MediaStore.Audio.Media._ID,
-            MediaStore.Audio.Media.DISPLAY_NAME,
-            MediaStore.Audio.Media.TITLE,
-            MediaStore.Audio.Media.ARTIST,
-            MediaStore.Audio.Media.ALBUM,
-            MediaStore.Audio.Media.DURATION,
-            MediaStore.Audio.Media.RELATIVE_PATH,
-            MediaStore.Audio.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Audio.Media.MIME_TYPE,
-            MediaStore.Audio.Media.DATE_ADDED,
-            MediaStore.Audio.Media.DATA,
-            // 音轨号是「目录代表封面」选曲的排序依据。老列所有版本都有；新列
-            // CD_TRACK_NUMBER 只有 API 30+ 存在，低版本把未知列放进 projection
-            // 会被 MediaStore 拒绝，所以按 SDK 条件添加。
-            MediaStore.Audio.Media.TRACK,
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            projectionColumns.add(MediaStore.MediaColumns.CD_TRACK_NUMBER)
-        }
-        val projection = projectionColumns.toTypedArray()
+        getMediaLibraryExecutor().execute {
+            try {
+                val projectionColumns = mutableListOf(
+                    MediaStore.Audio.Media._ID,
+                    MediaStore.Audio.Media.DISPLAY_NAME,
+                    MediaStore.Audio.Media.TITLE,
+                    MediaStore.Audio.Media.ARTIST,
+                    MediaStore.Audio.Media.ALBUM,
+                    MediaStore.Audio.Media.DURATION,
+                    MediaStore.Audio.Media.RELATIVE_PATH,
+                    MediaStore.Audio.Media.BUCKET_DISPLAY_NAME,
+                    MediaStore.Audio.Media.MIME_TYPE,
+                    MediaStore.Audio.Media.DATE_ADDED,
+                    MediaStore.Audio.Media.DATA,
+                    // 音轨号是「目录代表封面」选曲的排序依据。老列所有版本都有；新列
+                    // CD_TRACK_NUMBER 只有 API 30+ 存在，低版本把未知列放进 projection
+                    // 会被 MediaStore 拒绝，所以按 SDK 条件添加。
+                    MediaStore.Audio.Media.TRACK,
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    projectionColumns.add(MediaStore.MediaColumns.CD_TRACK_NUMBER)
+                }
+                val projection = projectionColumns.toTypedArray()
 
-        val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
-        val items = mutableListOf<Map<String, Any?>>()
-        NativeLog.d(
-            "AudioCore",
-            "handleScanAudioLibrary query uri=${MediaStore.Audio.Media.EXTERNAL_CONTENT_URI} " +
-                "sortOrder=$sortOrder projectionSize=${projection.size}",
-        )
+                val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
+                val items = mutableListOf<Map<String, Any?>>()
+                NativeLog.d(
+                    "AudioCore",
+                    "handleScanAudioLibrary query uri=${MediaStore.Audio.Media.EXTERNAL_CONTENT_URI} " +
+                        "sortOrder=$sortOrder projectionSize=${projection.size}",
+                )
 
-        safeContext.contentResolver.query(
-            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-            projection,
-            null,
-            null,
-            sortOrder,
-        )?.use { cursor ->
-            val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-            val displayNameIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
-            val titleIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
-            val artistIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
-            val albumIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-            val durationIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-            val relativePathIndex = cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
-            val bucketNameIndex = cursor.getColumnIndex(MediaStore.Audio.Media.BUCKET_DISPLAY_NAME)
-            val mimeTypeIndex = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
-            val dateAddedIndex = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
-            val dataIndex = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
-            // 列可能不存在（低版本 / 定制 ROM），getColumnIndex 返回 -1，读取前必须判。
-            val trackIndex = cursor.getColumnIndex(MediaStore.Audio.Media.TRACK)
-            val cdTrackIndex = cursor.getColumnIndex(MediaStore.MediaColumns.CD_TRACK_NUMBER)
+                safeContext.contentResolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    null,
+                    null,
+                    sortOrder,
+                )?.use { cursor ->
+                    val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                    val displayNameIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+                    val titleIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                    val artistIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                    val albumIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                    val durationIndex = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                    val relativePathIndex = cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+                    val bucketNameIndex = cursor.getColumnIndex(MediaStore.Audio.Media.BUCKET_DISPLAY_NAME)
+                    val mimeTypeIndex = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
+                    val dateAddedIndex = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
+                    val dataIndex = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                    // 列可能不存在（低版本 / 定制 ROM），getColumnIndex 返回 -1，读取前必须判。
+                    val trackIndex = cursor.getColumnIndex(MediaStore.Audio.Media.TRACK)
+                    val cdTrackIndex = cursor.getColumnIndex(MediaStore.MediaColumns.CD_TRACK_NUMBER)
 
-            while (cursor.moveToNext()) {
-                val id = cursor.getLong(idIndex)
-                val mimeType = if (mimeTypeIndex >= 0) cursor.getString(mimeTypeIndex) else null
-                val durationMs = cursor.getLong(durationIndex)
-                val isPlayableAudio =
-                    (mimeType?.startsWith("audio/") == true) || durationMs > 0L
-                if (!isPlayableAudio) {
-                    continue
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idIndex)
+                        val mimeType = if (mimeTypeIndex >= 0) cursor.getString(mimeTypeIndex) else null
+                        val durationMs = cursor.getLong(durationIndex)
+                        val isPlayableAudio =
+                            (mimeType?.startsWith("audio/") == true) || durationMs > 0L
+                        if (!isPlayableAudio) {
+                            continue
+                        }
+
+                        val contentUri = Uri.withAppendedPath(
+                            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                            id.toString(),
+                        ).toString()
+                        val relativePath = if (relativePathIndex >= 0) cursor.getString(relativePathIndex) else null
+                        val dataPath = if (dataIndex >= 0) cursor.getString(dataIndex) else null
+                        val folderPath = relativePath?.takeIf { it.isNotBlank() }
+                            ?: dataPath?.substringBeforeLast('/', missingDelimiterValue = "")
+                            ?: ""
+
+                        // 新列优先，没填就退回老列；"3/12" / 0 / 空一律收敛成 null 或正整数。
+                        val trackNumber = parseTrackNumber(
+                            if (cdTrackIndex >= 0) cursor.getString(cdTrackIndex) else null
+                        ) ?: parseTrackNumber(
+                            if (trackIndex >= 0) cursor.getString(trackIndex) else null
+                        )
+
+                        items.add(
+                            mapOf(
+                                "id" to id.toString(),
+                                "uri" to contentUri,
+                                "filePath" to dataPath,
+                                "title" to cursor.getString(titleIndex),
+                                "displayName" to cursor.getString(displayNameIndex),
+                                "artist" to cursor.getString(artistIndex),
+                                "album" to cursor.getString(albumIndex),
+                                "durationMs" to durationMs,
+                                "relativePath" to folderPath,
+                                "bucketDisplayName" to if (bucketNameIndex >= 0) cursor.getString(bucketNameIndex) else null,
+                                "mimeType" to mimeType,
+                                "dateAddedSeconds" to if (dateAddedIndex >= 0) cursor.getLong(dateAddedIndex) else null,
+                                "trackNumber" to trackNumber,
+                            ),
+                        )
+                    }
                 }
 
-                val contentUri = Uri.withAppendedPath(
-                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                    id.toString(),
-                ).toString()
-                val relativePath = if (relativePathIndex >= 0) cursor.getString(relativePathIndex) else null
-                val dataPath = if (dataIndex >= 0) cursor.getString(dataIndex) else null
-                val folderPath = relativePath?.takeIf { it.isNotBlank() }
-                    ?: dataPath?.substringBeforeLast('/', missingDelimiterValue = "")
-                    ?: ""
-
-                // 新列优先，没填就退回老列；"3/12" / 0 / 空一律收敛成 null 或正整数。
-                val trackNumber = parseTrackNumber(
-                    if (cdTrackIndex >= 0) cursor.getString(cdTrackIndex) else null
-                ) ?: parseTrackNumber(
-                    if (trackIndex >= 0) cursor.getString(trackIndex) else null
+                NativeLog.d(
+                    "AudioCore",
+                    "handleScanAudioLibrary finished count=${items.size}",
                 )
+                if (items.isEmpty()) {
+                    NativeLog.w(
+                        "AudioCore",
+                        "MediaStore query returned no playable audio items. Permission granted=$permissionGranted",
+                    )
+                }
 
-                items.add(
-                    mapOf(
-                        "id" to id.toString(),
-                        "uri" to contentUri,
-                        "filePath" to dataPath,
-                        "title" to cursor.getString(titleIndex),
-                        "displayName" to cursor.getString(displayNameIndex),
-                        "artist" to cursor.getString(artistIndex),
-                        "album" to cursor.getString(albumIndex),
-                        "durationMs" to durationMs,
-                        "relativePath" to folderPath,
-                        "bucketDisplayName" to if (bucketNameIndex >= 0) cursor.getString(bucketNameIndex) else null,
-                        "mimeType" to mimeType,
-                        "dateAddedSeconds" to if (dateAddedIndex >= 0) cursor.getLong(dateAddedIndex) else null,
-                        "trackNumber" to trackNumber,
-                    ),
-                )
+                result.success(items)
+            } catch (e: Exception) {
+                NativeLog.e("AudioCore", "handleScanAudioLibrary failed: ${e.message}", e)
+                result.error("SCAN_ERROR", e.message, null)
             }
         }
-
-        NativeLog.d(
-            "AudioCore",
-            "handleScanAudioLibrary finished count=${items.size} " +
-                "permission=${hasAudioPermission()}",
-        )
-        if (items.isEmpty()) {
-            NativeLog.w(
-                "AudioCore",
-                "MediaStore query returned no playable audio items. Permission granted=${hasAudioPermission()}",
-            )
-        }
-
-        result.success(items)
     }
 
     private fun hasAudioPermission(): Boolean {
@@ -1731,6 +1749,8 @@ class MyExoplayerPlugin :
             }
         }
         activeTransformers.clear()
+        mediaLibraryExecutor?.shutdownNow()
+        mediaLibraryExecutor = null
         activityBinding = null
         activity = null
     }
