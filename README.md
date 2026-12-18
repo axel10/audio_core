@@ -9,6 +9,23 @@ Vynody 的音频核心模块，负责播放器控制、转码、波形/频谱分
 - Linux: Rust native plugin，依赖系统 ALSA 和本地 FFmpeg 产物
 - Windows: Rust native plugin
 
+## Windows 构建依赖
+
+Windows 上构建 `audio_core` 时，Cargokit 会调用 `rustup`，且 `ffmpeg-sys-next` 会通过 `bindgen` 解析 FFmpeg 头文件，因此需要额外准备以下环境：
+
+1. **Rust 工具链（`rustup`）**：需通过 `rustup` 安装并配置 `stable` 工具链（`rustup` 须在 `PATH` 中）。
+2. **Visual Studio**：安装“使用 C++ 的桌面开发”工作负载（提供 MSVC 与 Windows SDK）。
+3. **LLVM（`libclang.dll`）**：
+   ```powershell
+   winget install LLVM.LLVM
+   ```
+   安装后将环境变量 `LIBCLANG_PATH` 指向 `libclang.dll` 所在目录（默认通常为 `C:\Program Files\LLVM\bin`），并重启终端/IDE：
+   ```powershell
+   [Environment]::SetEnvironmentVariable("LIBCLANG_PATH", "C:\Program Files\LLVM\bin", "User")
+   ```
+   如果缺少该依赖，构建日志通常会出现：
+   - `Unable to find libclang: "couldn't find any valid shared libraries matching: ['clang.dll', 'libclang.dll']..."`
+
 ## Linux 构建依赖
 
 Linux 上构建 `audio_core` 时，需要先安装系统开发包，否则 Rust 侧的 `alsa-sys` 会因为找不到 `alsa.pc` 而失败。
