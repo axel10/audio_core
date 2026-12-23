@@ -6,8 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.media.audiofx.Equalizer
-import android.media.audiofx.BassBoost
 import android.os.Build
 import android.provider.MediaStore
 import android.os.Handler
@@ -130,8 +128,6 @@ class MyExoplayerPlugin :
         val fftProcessor: FFTAudioProcessor,
         val cppEqualizerProcessor: CppEqualizerProcessor,
         val rustReverbProcessor: RustReverbProcessor,
-        var equalizer: Equalizer? = null,
-        var bassBoost: BassBoost? = null,
         var volumeAnimator: VolumeFadeTask? = null,
         var volumeCommandGeneration: Long = 0L
     )
@@ -163,9 +159,6 @@ class MyExoplayerPlugin :
                         "isPlaying=${ctxRef.player.isPlaying} playWhenReady=${ctxRef.player.playWhenReady} " +
                         "pos=${ctxRef.player.currentPosition} duration=${ctxRef.player.duration}",
                 )
-                if (state == Player.STATE_READY) {
-                    instance?.ensureAudioEffects(ctxRef.id)
-                }
                 instance?.sendPlayerState(ctxRef.id)
             }
 
@@ -527,22 +520,6 @@ class MyExoplayerPlugin :
         player.addListener(createPlayerListener(ctx))
         playerContexts[id] = ctx
         return ctx
-    }
-
-    private fun ensureAudioEffects(id: String) {
-        val ctx = playerContexts[id] ?: return
-        val sessionId = ctx.player.audioSessionId
-        if (sessionId != 0 && (ctx.equalizer == null || ctx.equalizer?.id != sessionId)) {
-            try {
-                ctx.equalizer?.release()
-                ctx.bassBoost?.release()
-                
-                ctx.equalizer = Equalizer(0, sessionId)
-                ctx.bassBoost = BassBoost(0, sessionId)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
     }
 
     private class MainThreadResult(private val result: Result) : Result {
@@ -925,37 +902,6 @@ class MyExoplayerPlugin :
                 val duration = snapshotCtx.player.duration
                 result.success(if (duration < 0) 0L else duration)
             }
-            "setEqualizerConfig" -> {
-                ensureAudioEffects(playerId)
-                val eq = ctx.equalizer
-                val bb = ctx.bassBoost
-                if (eq == null || bb == null) {
-                    result.error("EFFECT_ERROR", "Equalizer not initialized", null)
-                    return
-                }
-
-                val enabled = call.argument<Boolean>("enabled") ?: false
-                val bandGains = call.argument<List<Double>>("bandGains")
-                val bassBoostDb = call.argument<Double>("bassBoostDb") ?: 0.0
-
-                eq.enabled = enabled
-                bb.enabled = enabled
-
-                if (bandGains != null) {
-                    val numBands = eq.numberOfBands.toInt()
-                    for (i in 0 until numBands) {
-                        if (i < bandGains.size) {
-                            val level = (bandGains[i] * 100).toInt().toShort()
-                            val range = eq.bandLevelRange
-                            val clampedLevel = if (level < range[0]) range[0] else if (level > range[1]) range[1] else level
-                            eq.setBandLevel(i.toShort(), clampedLevel)
-                        }
-                    }
-                }
-                val strength = (bassBoostDb * 1000 / 15.0).toInt().coerceIn(0, 1000).toShort()
-                bb.setStrength(strength)
-                result.success(null)
-            }
             "setCppEqualizerBassBoost" -> {
                 val gainDb = call.argument<Double>("gainDb")?.toFloat() ?: 0f
                 val freqHz = call.argument<Double>("freqHz")?.toFloat() ?: 80f
@@ -1020,10 +966,6 @@ class MyExoplayerPlugin :
                 cppEqualizerConfig = cppEqualizerConfig.copy(enabled = enabled)
                 playerContexts.values.forEach { playerContext ->
                     playerContext.cppEqualizerProcessor.setEnabled(enabled)
-                    if (enabled) {
-                        playerContext.equalizer?.enabled = false
-                        playerContext.bassBoost?.enabled = false
-                    }
                 }
                 result.success(null)
             }
@@ -1052,27 +994,6 @@ class MyExoplayerPlugin :
                     applyReverbConfig(playerContext.rustReverbProcessor, reverbConfig)
                 }
                 result.success(null)
-            }
-            "getSystemEqualizerParams" -> {
-                ensureAudioEffects(playerId)
-                val eq = ctx.equalizer
-                if (eq == null) {
-                    result.error("EFFECT_ERROR", "Equalizer not initialized", null)
-                    return
-                }
-                val numBands = eq.numberOfBands.toInt()
-                val frequencies = mutableListOf<Int>()
-                for (i in 0 until numBands) {
-                    frequencies.add(eq.getCenterFreq(i.toShort()))
-                }
-                val range = eq.bandLevelRange
-                val params = mapOf(
-                    "numBands" to numBands,
-                    "frequencies" to frequencies,
-                    "minLevel" to range[0].toInt(),
-                    "maxLevel" to range[1].toInt()
-                )
-                result.success(params)
             }
             "dispose" -> {
                 val activeCrossfadeContext = playerId == CROSSFADE_PLAYER_ID && activeCrossfadeSession != null
@@ -1587,8 +1508,6 @@ class MyExoplayerPlugin :
         ctx.volumeAnimator = null
         ctx.fftProcessor.onFftUpdated = null
         ctx.player.release()
-        ctx.equalizer?.release()
-        ctx.bassBoost?.release()
         ctx.cppEqualizerProcessor.release()
         ctx.rustReverbProcessor.release()
     }

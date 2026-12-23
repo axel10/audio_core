@@ -468,15 +468,6 @@ class AndroidAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     }
   }
 
-  // Internal helper for non-AudioEngine interface methods if needed
-  Future<Map<String, dynamic>?> getSystemEqualizerParams() async {
-    final Map<dynamic, dynamic>? result = await _channel.invokeMethod(
-      'getSystemEqualizerParams',
-      {'playerId': _activePlayerId},
-    );
-    return result?.cast<String, dynamic>();
-  }
-
   @override
   Future<void> prepareForFileWrite() async {
     final path = _currentPath;
