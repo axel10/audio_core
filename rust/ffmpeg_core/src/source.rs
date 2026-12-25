@@ -17,6 +17,8 @@ use crate::{ensure_initialized, AudioProbe, Error, Result};
 // integer decimation with FFmpeg polyphase filtering without 48kHz fractional artifacts.
 pub const DSD_OUTPUT_SAMPLE_RATE_44K: u32 = 176_400;
 pub const DSD_OUTPUT_SAMPLE_RATE_48K: u32 = 192_000;
+pub const DSD_WAVEFORM_SAMPLE_RATE_44K: u32 = 11_025;
+pub const DSD_WAVEFORM_SAMPLE_RATE_48K: u32 = 12_000;
 const PENDING_SAMPLES_THRESHOLD: usize = 16_384;
 
 fn is_dsd_codec(codec_id: ffmpeg::codec::Id) -> bool {
@@ -107,6 +109,17 @@ unsafe impl Send for AudioSource {}
 
 impl AudioSource {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_options(path, false)
+    }
+
+    /// Opens an audio source configured for waveform envelope extraction.
+    /// For DSD inputs, downsamples directly to 11.025 kHz / 12 kHz instead of
+    /// 176.4 kHz / 192 kHz to dramatically reduce CPU and sample processing cost.
+    pub fn open_for_waveform(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_options(path, true)
+    }
+
+    fn open_with_options(path: impl AsRef<Path>, for_waveform: bool) -> Result<Self> {
         ensure_initialized()?;
 
         let path_ref = path.as_ref();
@@ -166,7 +179,14 @@ impl AudioSource {
         let target_format = ffmpeg::format::Sample::F32(SampleType::Packed);
         let target_layout = source_layout;
         let target_rate = if resample_to_fixed_rate {
-            if source_rate % 48_000 == 0 && source_rate % 44_100 != 0 {
+            let is_48k_family = source_rate % 48_000 == 0 && source_rate % 44_100 != 0;
+            if for_waveform {
+                if is_48k_family {
+                    DSD_WAVEFORM_SAMPLE_RATE_48K
+                } else {
+                    DSD_WAVEFORM_SAMPLE_RATE_44K
+                }
+            } else if is_48k_family {
                 DSD_OUTPUT_SAMPLE_RATE_48K
             } else {
                 DSD_OUTPUT_SAMPLE_RATE_44K

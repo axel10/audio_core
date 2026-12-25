@@ -286,24 +286,72 @@ class AndroidAudioEngine with TrackArtworkSupport, FileWriteLeaseSupport
     throw UnsupportedError('PCM extraction is not available on Android.');
   }
 
+  final Map<String, Future<List<double>>> _inFlightWaveforms =
+      <String, Future<List<double>>>{};
+
   @override
   Future<List<double>> getWaveform({
     required String path,
     required int expectedChunks,
     int sampleStride = 0,
+  }) {
+    final key = '$path|$expectedChunks|$sampleStride';
+    final existing = _inFlightWaveforms[key];
+    if (existing != null) {
+      debugPrint('[AndroidAudioEngine] getWaveform deduped in-flight: $key');
+      return existing;
+    }
+
+    final future = _computeWaveform(
+      path: path,
+      expectedChunks: expectedChunks,
+      sampleStride: sampleStride,
+    );
+    _inFlightWaveforms[key] = future;
+    future.whenComplete(() {
+      if (identical(_inFlightWaveforms[key], future)) {
+        _inFlightWaveforms.remove(key);
+      }
+    });
+    return future;
+  }
+
+  Future<List<double>> _computeWaveform({
+    required String path,
+    required int expectedChunks,
+    int sampleStride = 0,
   }) async {
+    final sw = Stopwatch()..start();
+    debugPrint(
+      '[AndroidAudioEngine] getWaveform start: path=$path, chunks=$expectedChunks, stride=$sampleStride',
+    );
     try {
       final result = await ScopedFileAccess.withFfmpegInput<List<double>>(
         path,
-        (input) => loadWaveformFromRust(
-          path: input,
-          expectedChunks: expectedChunks,
-          sampleStride: sampleStride,
-        ),
+        (input) {
+          debugPrint(
+            '[AndroidAudioEngine] getWaveform ffmpegInput: input=$input (isPipe=${input.startsWith('pipe:')})',
+          );
+          return loadWaveformFromRust(
+            path: input,
+            expectedChunks: expectedChunks,
+            sampleStride: sampleStride,
+          );
+        },
+      );
+      sw.stop();
+      final maxVal = result.isEmpty
+          ? 0.0
+          : result.reduce((a, b) => a > b ? a : b);
+      debugPrint(
+        '[AndroidAudioEngine] getWaveform done in ${sw.elapsedMilliseconds}ms: len=${result.length}, max=$maxVal, path=$path',
       );
       if (result.isNotEmpty) return result;
-    } catch (e) {
-      debugPrint('[AndroidAudioEngine] getWaveform failed: $e');
+    } catch (e, stack) {
+      sw.stop();
+      debugPrint(
+        '[AndroidAudioEngine] getWaveform failed after ${sw.elapsedMilliseconds}ms: $e\n$stack',
+      );
     }
 
     return const <double>[];

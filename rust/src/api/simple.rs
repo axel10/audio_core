@@ -211,16 +211,76 @@ pub mod controller {
             None => return Err("path is required when no audio is loaded".to_string()),
         };
 
-        let mut source = AudioSource::open(Path::new(&target_path))
-            .map_err(|e| format!("open audio source failed: {}", e))?;
+        let start_time = std::time::Instant::now();
+        log::info!(
+            "[WaveformRust] start: path={} chunks={} stride={}",
+            target_path,
+            expected_chunks,
+            sample_stride
+        );
+
+        if !target_path.starts_with("pipe:") && !target_path.contains("://") {
+            match try_get_dsf_waveform(Path::new(&target_path), expected_chunks, sample_stride) {
+                Ok(Some(dsf_waveform)) => {
+                    let non_zero = dsf_waveform.iter().filter(|&&v| v > 0.0).count();
+                    let max_val = dsf_waveform.iter().copied().fold(0.0f64, f64::max);
+                    log::info!(
+                        "[WaveformRust] DSF fast-path done in {}ms: chunks={} non_zero={} max={:.5} path={}",
+                        start_time.elapsed().as_millis(),
+                        dsf_waveform.len(),
+                        non_zero,
+                        max_val,
+                        target_path
+                    );
+                    return Ok(dsf_waveform);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!(
+                        "[WaveformRust] DSF fast-path failed ({}), falling back to FFmpeg: {}",
+                        e,
+                        target_path
+                    );
+                }
+            }
+        }
+
+        let mut source = AudioSource::open_for_waveform(Path::new(&target_path)).map_err(|e| {
+            log::error!(
+                "[WaveformRust] AudioSource::open_for_waveform failed after {}ms for {}: {}",
+                start_time.elapsed().as_millis(),
+                target_path,
+                e
+            );
+            format!("open audio source failed: {}", e)
+        })?;
         let channels = source.channels() as usize;
         let sample_rate = source.sample_rate();
         if channels == 0 || sample_rate == 0 {
+            log::error!(
+                "[WaveformRust] invalid audio source: channels={} sample_rate={} path={}",
+                channels,
+                sample_rate,
+                target_path
+            );
             return Err("invalid audio source".to_string());
         }
 
         let duration_secs = source.total_duration().map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        log::info!(
+            "[WaveformRust] opened in {}ms: is_dsd={} channels={} sample_rate={} duration_secs={:.3} path={}",
+            start_time.elapsed().as_millis(),
+            source.is_dsd(),
+            channels,
+            sample_rate,
+            duration_secs,
+            target_path
+        );
         if duration_secs <= 0.0 {
+            log::warn!(
+                "[WaveformRust] duration <= 0, entering full in-memory fallback for {}",
+                target_path
+            );
             // Fallback: decode everything from source
             let mut pcm = Vec::new();
             let stride = sample_stride.max(1);
@@ -252,7 +312,14 @@ pub mod controller {
                     }
                 }
             }
-            return get_audio_waveform_fallback_with_pcm(pcm, channels, expected_chunks);
+            let result = get_audio_waveform_fallback_with_pcm(pcm, channels, expected_chunks);
+            log::info!(
+                "[WaveformRust] fallback done in {}ms: ok={} len={}",
+                start_time.elapsed().as_millis(),
+                result.is_ok(),
+                result.as_ref().map(|v| v.len()).unwrap_or(0)
+            );
+            return result;
         }
 
         let estimated_total_frames = (duration_secs * sample_rate as f64).round() as usize;
@@ -276,78 +343,65 @@ pub mod controller {
         }
 
         let mut window_sum_sq = vec![0.0; window_count];
-        let mut window_sample_counts = vec![0; window_count];
+        let mut window_sample_counts = vec![0usize; window_count];
 
-        let mut mono_sample_idx = 0;
-        let mut frame_buf = vec![0.0f32; channels];
+        let mut mono_sample_idx = 0usize;
+        let frames_per_block = 1024usize;
+        let block_samples = frames_per_block.saturating_mul(channels);
+        let mut batch = Vec::with_capacity(block_samples);
+        let inv_channels = 1.0f64 / channels as f64;
+        let window_count_u64 = window_count as u64;
+        let est_total_u64 = estimated_total_mono_samples as u64;
+        let max_window_idx = window_count - 1;
 
-        if stride <= 1 {
-            loop {
-                let mut got_frame = true;
-                for c in 0..channels {
-                    if let Some(s) = source.next() {
-                        frame_buf[c] = s;
-                    } else {
-                        got_frame = false;
+        let mut block_idx = 0usize;
+        loop {
+            batch.clear();
+            while batch.len() < block_samples {
+                let remaining = block_samples - batch.len();
+                match source.read_samples(&mut batch, remaining) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        log::warn!(
+                            "[WaveformRust] read_samples error after {}ms (mono_samples={}): {}",
+                            start_time.elapsed().as_millis(),
+                            mono_sample_idx,
+                            e
+                        );
                         break;
                     }
                 }
-                if !got_frame {
-                    break;
-                }
-
-                let mut sum = 0.0;
-                for &s in &frame_buf {
-                    sum += s as f64;
-                }
-                let mono = sum / channels as f64;
-
-                let w = (mono_sample_idx * window_count) / estimated_total_mono_samples;
-                let w = w.min(window_count - 1);
-
-                window_sum_sq[w] += mono * mono;
-                window_sample_counts[w] += 1;
-
-                mono_sample_idx += 1;
             }
-        } else {
-            let mut block_idx = 0usize;
-            let mut done = false;
-            while !done {
-                let keep_block = block_idx % stride == 0;
-                block_idx += 1;
+            if batch.is_empty() {
+                break;
+            }
 
-                for _ in 0..1024 {
-                    let mut got_frame = true;
+            let keep_block = stride <= 1 || block_idx % stride == 0;
+            block_idx = block_idx.saturating_add(1);
+
+            if keep_block {
+                let frames = batch.len() / channels;
+                for frame in 0..frames {
+                    let base = frame * channels;
+                    let mut sum = 0.0f64;
                     for c in 0..channels {
-                        if let Some(s) = source.next() {
-                            frame_buf[c] = s;
-                        } else {
-                            got_frame = false;
-                            break;
-                        }
+                        sum += batch[base + c] as f64;
                     }
-                    if !got_frame {
-                        done = true;
-                        break;
-                    }
+                    let mono = sum * inv_channels;
 
-                    if keep_block {
-                        let mut sum = 0.0;
-                        for &s in &frame_buf {
-                            sum += s as f64;
-                        }
-                        let mono = sum / channels as f64;
+                    let w = ((mono_sample_idx as u64 * window_count_u64) / est_total_u64) as usize;
+                    let w = w.min(max_window_idx);
 
-                        let w = (mono_sample_idx * window_count) / estimated_total_mono_samples;
-                        let w = w.min(window_count - 1);
+                    window_sum_sq[w] += mono * mono;
+                    window_sample_counts[w] += 1;
 
-                        window_sum_sq[w] += mono * mono;
-                        window_sample_counts[w] += 1;
-
-                        mono_sample_idx += 1;
-                    }
+                    mono_sample_idx += 1;
                 }
+            }
+
+            if batch.len() < block_samples {
+                break;
             }
         }
 
@@ -372,7 +426,20 @@ pub mod controller {
             out[chunk] = max_value.clamp(0.0, 1.0);
         }
 
-        Ok(out.into_iter().map(round_waveform_precision).collect())
+        let rounded: Vec<f64> = out.into_iter().map(round_waveform_precision).collect();
+        let non_zero = rounded.iter().filter(|&&v| v > 0.0).count();
+        let max_val = rounded.iter().copied().fold(0.0f64, f64::max);
+        log::info!(
+            "[WaveformRust] done in {}ms: mono_samples={} est_total={} chunks={} non_zero={} max={:.5}",
+            start_time.elapsed().as_millis(),
+            mono_sample_idx,
+            estimated_total_mono_samples,
+            rounded.len(),
+            non_zero,
+            max_val
+        );
+
+        Ok(rounded)
     }
     pub fn set_audio_equalizer_config(_config: EqualizerConfig) -> Result<(), String> {
         Ok(())
@@ -475,6 +542,175 @@ pub mod controller {
         }
 
         Ok(pcm)
+    }
+
+    /// Fast DSF waveform extraction using 1-bit DSD density (`count_ones`)
+    /// demodulation instead of FFmpeg's `swr_convert` FIR filter.
+    ///
+    /// Returns `Ok(None)` if the file is not a standard DSF file so the caller
+    /// can transparently fall back to the FFmpeg decoder path.
+    fn try_get_dsf_waveform(
+        path: &Path,
+        expected_chunks: usize,
+        sample_stride: usize,
+    ) -> Result<Option<Vec<f64>>, String> {
+        use std::fs::File;
+        use std::io::{BufReader, Read, Seek, SeekFrom};
+
+        let file = File::open(path).map_err(|e| format!("open failed: {}", e))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+
+        // DSD chunk (28 bytes)
+        let mut dsd_hdr = [0u8; 28];
+        if reader.read_exact(&mut dsd_hdr).is_err() || &dsd_hdr[0..4] != b"DSD " {
+            return Ok(None);
+        }
+        let dsd_chunk_size = u64::from_le_bytes(dsd_hdr[4..12].try_into().unwrap());
+        if dsd_chunk_size != 28 {
+            return Ok(None);
+        }
+
+        // fmt chunk (52 bytes)
+        let mut fmt_hdr = [0u8; 52];
+        reader
+            .read_exact(&mut fmt_hdr)
+            .map_err(|e| format!("read fmt chunk failed: {}", e))?;
+        if &fmt_hdr[0..4] != b"fmt " {
+            return Ok(None);
+        }
+        let fmt_chunk_size = u64::from_le_bytes(fmt_hdr[4..12].try_into().unwrap());
+        let format_version = u32::from_le_bytes(fmt_hdr[12..16].try_into().unwrap());
+        let format_id = u32::from_le_bytes(fmt_hdr[16..20].try_into().unwrap());
+        let channels = u32::from_le_bytes(fmt_hdr[24..28].try_into().unwrap()) as usize;
+        let dsd_sample_rate = u32::from_le_bytes(fmt_hdr[28..32].try_into().unwrap());
+        let bits_per_sample = u32::from_le_bytes(fmt_hdr[32..36].try_into().unwrap());
+        let sample_count = u64::from_le_bytes(fmt_hdr[36..44].try_into().unwrap());
+        let block_size = u32::from_le_bytes(fmt_hdr[44..48].try_into().unwrap()) as usize;
+
+        if fmt_chunk_size != 52
+            || format_version != 1
+            || format_id != 0
+            || channels == 0
+            || channels > 16
+            || dsd_sample_rate == 0
+            || (bits_per_sample != 1 && bits_per_sample != 8)
+            || block_size == 0
+            || block_size > 1_048_576
+        {
+            return Ok(None);
+        }
+
+        // data chunk header (12 bytes)
+        let mut data_hdr = [0u8; 12];
+        reader
+            .read_exact(&mut data_hdr)
+            .map_err(|e| format!("read data header failed: {}", e))?;
+        if &data_hdr[0..4] != b"data" {
+            return Ok(None);
+        }
+        let data_chunk_size = u64::from_le_bytes(data_hdr[4..12].try_into().unwrap());
+        if data_chunk_size <= 12 {
+            return Ok(None);
+        }
+
+        let total_data_bytes = data_chunk_size - 12;
+        let frame_bytes = (block_size as u64).saturating_mul(channels as u64);
+        if frame_bytes == 0 {
+            return Ok(None);
+        }
+        let mut total_blocks = total_data_bytes / frame_bytes;
+        if sample_count > 0 {
+            let audio_bytes_per_ch = sample_count / 8;
+            let audio_blocks = (audio_bytes_per_ch + block_size as u64 - 1) / block_size as u64;
+            if audio_blocks > 0 && audio_blocks < total_blocks {
+                total_blocks = audio_blocks;
+            }
+        }
+        if total_blocks == 0 {
+            return Ok(None);
+        }
+
+        // Boxcar integration window sized to roughly ~11 kHz effective low-pass
+        // (32 bytes = 256 bits for DSD64, 64 bytes for DSD128, etc.).
+        let target_sub = (dsd_sample_rate / (8 * 11_025)).max(16) as usize;
+        let sub_bytes = target_sub.min(block_size).max(1);
+        let subs_per_block = block_size / sub_bytes;
+        if subs_per_block == 0 {
+            return Ok(None);
+        }
+
+        let window_count = expected_chunks.saturating_mul(WAVEFORM_RMS_WINDOWS_PER_CHUNK);
+        let mut window_sum_sq = vec![0.0f64; window_count];
+        let mut window_sample_counts = vec![0usize; window_count];
+
+        let inv_half_bits = 2.0f64 / (sub_bytes * 8) as f64;
+        let inv_channels = 1.0f64 / channels as f64;
+        let window_count_u64 = window_count as u64;
+        let max_window_idx = window_count - 1;
+        let total_pos = total_blocks.saturating_mul(subs_per_block as u64);
+        let stride = sample_stride.max(1) as u64;
+
+        let mut block_buf = vec![0u8; block_size * channels];
+        for b in 0..total_blocks {
+            if stride > 1 && b % stride != 0 {
+                reader
+                    .seek(SeekFrom::Current(frame_bytes as i64))
+                    .map_err(|e| format!("seek block failed: {}", e))?;
+                continue;
+            }
+
+            if let Err(e) = reader.read_exact(&mut block_buf) {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                return Err(format!("read block failed: {}", e));
+            }
+
+            let base_pos = b.saturating_mul(subs_per_block as u64);
+            for s in 0..subs_per_block {
+                let offset = s * sub_bytes;
+                let mut sum_amp = 0.0f64;
+                for c in 0..channels {
+                    let ch_base = c * block_size + offset;
+                    let slice = &block_buf[ch_base..ch_base + sub_bytes];
+                    let ones: u32 = slice.iter().map(|&byte| byte.count_ones()).sum();
+                    sum_amp += (ones as f64) * inv_half_bits - 1.0;
+                }
+                let mono = sum_amp * inv_channels;
+
+                let pos = base_pos + s as u64;
+                let w = ((pos * window_count_u64) / total_pos) as usize;
+                let w = w.min(max_window_idx);
+
+                window_sum_sq[w] += mono * mono;
+                window_sample_counts[w] += 1;
+            }
+        }
+
+        let mut envelope = vec![0.0f64; window_count];
+        for w in 0..window_count {
+            let count = window_sample_counts[w];
+            if count > 0 {
+                envelope[w] = (window_sum_sq[w] / count as f64).sqrt();
+            }
+        }
+
+        let mut out = vec![0.0f64; expected_chunks];
+        for chunk in 0..expected_chunks {
+            let start = (chunk * window_count) / expected_chunks;
+            let end = ((chunk + 1) * window_count) / expected_chunks;
+            let mut max_value = 0.0f64;
+            for value in &envelope[start..end] {
+                if *value > max_value {
+                    max_value = *value;
+                }
+            }
+            out[chunk] = max_value.clamp(0.0, 1.0);
+        }
+
+        Ok(Some(
+            out.into_iter().map(round_waveform_precision).collect(),
+        ))
     }
 
     fn mix_to_mono_samples(pcm: &[f32], channels: usize) -> Vec<f64> {
