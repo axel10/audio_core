@@ -168,3 +168,7 @@ dart run ffigen --config ffigen.yaml
 非常短的原生函数可以直接从任意 isolate 调用，例如 `lib/audio_core.dart` 里的 `sum`。
 
 较长时间运行的原生函数建议放到辅助 isolate 中执行，避免 Flutter 掉帧，例如 `lib/audio_core.dart` 里的 `sumAsync`。
+
+## 开源协议
+
+本项目采用 [Apache License 2.0](LICENSE) 许可协议。
