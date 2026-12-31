@@ -225,7 +225,6 @@ configure_args=(
   --disable-ffprobe
   --disable-avdevice
   --enable-network
-  --enable-small
   --enable-pic
   --disable-static
   --enable-shared
@@ -251,6 +250,9 @@ configure_args=(
 
   --enable-parsers
   --enable-demuxers
+  --enable-bsf=h264_mp4toannexb
+  --enable-bsf=extract_extradata
+  --enable-decoder=h264
 
   --enable-muxer=adts
   --enable-muxer=flac
