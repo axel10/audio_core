@@ -214,6 +214,13 @@ const PLAYBACK_SAMPLE_RATE: u32 = 44_100;
 
 static PLAYER_CONTROLLER: OnceLock<Mutex<PlayerController>> = OnceLock::new();
 static DEFAULT_OUTPUT_MONITOR: OnceLock<()> = OnceLock::new();
+static DEFAULT_OUTPUT_HOST: OnceLock<rodio::cpal::Host> = OnceLock::new();
+
+/// Reuse a single cpal `Host` instead of probing/spawning a new backend
+/// connection (e.g. a PulseAudio client thread) on every poll tick.
+fn default_audio_host() -> &'static rodio::cpal::Host {
+    DEFAULT_OUTPUT_HOST.get_or_init(rodio::cpal::default_host)
+}
 
 fn controller() -> &'static Mutex<PlayerController> {
     PLAYER_CONTROLLER.get_or_init(|| Mutex::new(PlayerController::new()))
@@ -376,6 +383,7 @@ struct PlayerController {
     bit_perfect: bool,
     sink: Option<OutputSink>,
     active_output_device_name: Option<String>,
+    pending_output_device_name: Option<String>,
     current_deck: Option<PlaybackDeck>,
     incoming_deck: Option<PlaybackDeck>,
     equalizer: Arc<EqualizerShared>,
@@ -749,6 +757,7 @@ impl PlayerController {
             bit_perfect: false,
             sink: None,
             active_output_device_name: None,
+            pending_output_device_name: None,
             current_deck: None,
             incoming_deck: None,
             equalizer: EqualizerShared::new(EqualizerConfig::default()),
@@ -834,9 +843,13 @@ impl PlayerController {
     }
 
     fn open_current_default_output() -> Result<(MixerDeviceSink, String), String> {
-        let device = rodio::cpal::default_host()
+        let device = default_audio_host()
             .default_output_device()
             .ok_or_else(|| "no default audio output device available".to_string())?;
+        Self::open_output_device(device)
+    }
+
+    fn open_output_device(device: rodio::cpal::Device) -> Result<(MixerDeviceSink, String), String> {
         let device_name = describe_output_device(&device);
         let preferred = DeviceSinkBuilder::from_device(device.clone())
             .map_err(|e| format!("prepare preferred audio device failed: {e}"))?
@@ -1415,19 +1428,34 @@ impl PlayerController {
             return;
         }
 
-        let current_default_device = rodio::cpal::default_host().default_output_device();
+        let current_default_device = default_audio_host().default_output_device();
         let current_name = current_default_device.as_ref().map(describe_output_device);
 
         let device_changed = self.active_output_device_name != current_name;
+        if !device_changed {
+            self.pending_output_device_name = None;
+        }
         // 注意：`sink.is_none()` 不再是恢复条件 —— 它同时代表「已释放」（dispose /
         // 独占 release_on_pause），会把刻意的释放撤销掉。只有在「确实有曲目在播，
         // 但输出流不见了」这种真异常下才补建。
         let sink_lost_while_playing = self.sink.is_none() && self.any_deck_playing();
-        let needs_recovery = self.sink_invalidated || device_changed || sink_lost_while_playing;
+        let immediate_recovery = self.sink_invalidated || sink_lost_while_playing;
+        let debounced_device_change = if device_changed && !immediate_recovery {
+            if self.pending_output_device_name == current_name {
+                true
+            } else {
+                self.pending_output_device_name = current_name.clone();
+                false
+            }
+        } else {
+            false
+        };
+        let needs_recovery = immediate_recovery || debounced_device_change;
 
         if !needs_recovery {
             return;
         }
+        self.pending_output_device_name = None;
 
         info!(
             "[AudioDeviceMonitor] Output device change/recovery detected: device_changed={}, sink_invalidated={}, sink_is_none={}, sink_lost_while_playing={}, current_name={:?}",
@@ -1451,8 +1479,8 @@ impl PlayerController {
         // Attempt to open new output
         // 这一支只在共享模式下走，独占模式由 poll_exclusive_output_device 处理，
         // 所以这里固定开共享流是与 output_mode 一致的。
-        if current_name.is_some() {
-            match Self::open_current_default_output() {
+        if let Some(device) = current_default_device {
+            match Self::open_output_device(device) {
                 Ok((new_sink, name)) => {
                     self.sink = Some(OutputSink::Shared(new_sink));
                     self.active_output_device_name = Some(name);
@@ -2600,7 +2628,7 @@ pub fn get_audio_output_devices() -> Result<Vec<AudioDeviceDesc>, String> {
     #[cfg(not(target_os = "windows"))]
     {
         let mut list = Vec::new();
-        if let Some(dev) = rodio::cpal::default_host().default_output_device() {
+        if let Some(dev) = default_audio_host().default_output_device() {
             let name = describe_output_device(&dev);
             list.push(AudioDeviceDesc {
                 id: name.clone(),
